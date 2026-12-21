@@ -247,7 +247,6 @@ class SessionUI {
                   maxTokens: Math.min(model.maxTokens, 7000),
                   cacheRetention: "none",
                   sessionId,
-                  reasoning: "off",
                   signal: batchSignal,
                 }).result();
                 received = message.stopReason === "stop" || message.stopReason === "length";

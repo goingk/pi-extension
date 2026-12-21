@@ -1,0 +1,35 @@
+{
+  "name": "pi-plan-mode",
+  "version": "0.1.0",
+  "description": "Review, approve and revise read-only implementation plans in Pi.",
+  "keywords": [
+    "pi",
+    "pi-extension"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goingk/pi-extension.git",
+    "directory": "pi-plan-mode"
+  },
+  "homepage": "https://github.com/goingk/pi-extension/tree/main/pi-plan-mode",
+  "bugs": {
+    "url": "https://github.com/goingk/pi-extension/issues"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "typebox": "1.3.27"
+  }
+}

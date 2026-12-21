@@ -6,11 +6,12 @@
   "author": "goingk",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/goingk/pi-ui-zh.git"
+    "url": "git+https://github.com/goingk/pi-extension.git",
+    "directory": "pi-ui-zh"
   },
-  "homepage": "https://github.com/goingk/pi-ui-zh#readme",
+  "homepage": "https://github.com/goingk/pi-extension/tree/main/pi-ui-zh",
   "bugs": {
-    "url": "https://github.com/goingk/pi-ui-zh/issues"
+    "url": "https://github.com/goingk/pi-extension/issues"
   },
   "keywords": [
     "pi",
@@ -24,5 +25,18 @@
       "./index.ts"
     ],
     "changelogPath": "./CHANGELOG.md"
+  },
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "@earendil-works/pi-ai": "1.10.0",
+    "jiti": "2.7.0"
   }
 }

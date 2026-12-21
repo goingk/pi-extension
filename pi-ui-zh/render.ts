@@ -107,7 +107,7 @@ function install(): Hooks {
         const scope: Scope = { host, owner: details.owner, found: false, laidOut: new Set() };
         current = scope;
         try {
-          const lines = draw.call(this, width);
+          const lines: string[] = draw.call(this, width);
           const owner = scope.owner;
           const candidates = scope.laidOut.size ? lines.map((line: string) => scope.laidOut.has(line) ? "" : line) : lines;
           const adapted = owner ? state.lines(candidates, owner, (role, source) => state.lookup(owner, role, source), width) : candidates;
@@ -171,7 +171,7 @@ function install(): Hooks {
   for (const renderer of [TuiMainScreen, TuiAltScreen]) {
     method(renderer?.prototype, "showOverlay", (original) => function (this: object, component: any, ...args) {
       const host = hosts.get(this);
-      const state = host && states.get(host);
+      const state = host ? states.get(host) : undefined;
       if (state && component?.handleInput && !mounted.has(component)) {
         const owner = state.ownerFromStack(new Error().stack ?? "");
         if (owner) decorate(host, component, { owner, custom: true });
@@ -192,7 +192,7 @@ function install(): Hooks {
   method(SelectList.prototype, "render", (original) => function (this: any, width: number) {
     const auto = autocomplete.get(this);
     const host = auto?.host ?? current?.host;
-    const state = host && states.get(host);
+    const state = host ? states.get(host) : undefined;
     if (!state || !Array.isArray(this.filteredItems)) return original.call(this, width);
     const scopeOwner = current?.owner;
     if (!auto && !scopeOwner) return original.call(this, width);

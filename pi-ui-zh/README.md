@@ -27,20 +27,13 @@
 
 ## 安装
 
-需要 Pi 1.7.0 或兼容版本。
+在本仓库根目录执行以下命令。已通过 Pi 1.10.0 测试。
 
-```powershell
-pi install git:github.com/goingk/pi-ui-zh
+```sh
+pi install ./pi-ui-zh
 ```
 
-安装后执行 `/reload`，或者重启 Pi。
-
-更新和卸载：
-
-```powershell
-pi update git:github.com/goingk/pi-ui-zh
-pi remove git:github.com/goingk/pi-ui-zh
-```
+安装后执行 `/reload` 或重启 Pi。已通过旧仓库安装的用户请避免同时加载两个副本。
 
 ## 使用
 
@@ -74,10 +67,12 @@ pi remove git:github.com/goingk/pi-ui-zh
 
 ## 测试
 
-测试需要本机安装 Pi 1.7.0，并使用其虚拟模块运行真实列表组件。
+使用 Node.js 24，在本插件目录运行以下命令。测试使用本地开发依赖中的 Pi 组件。
 
-```powershell
-node --test tests/menu.test.mjs
+```sh
+npm ci
+npm run check
+npm test
 ```
 
 ## 许可证

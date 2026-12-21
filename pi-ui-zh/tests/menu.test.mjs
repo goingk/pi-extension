@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
-const install = new URL("../../../install/", import.meta.url);
-const version = (await readFile(new URL("current-version", install), "utf8")).trim();
-const modules = new URL(`releases/${version}/node_modules/`, install);
+const modules = new URL("../node_modules/", import.meta.url);
 const chunks = new URL("@earendil-works/pi-coding-agent/dist/bundle/chunks/", modules);
 const virtualEntry = (await readdir(chunks)).find((name) => /^virtual-modules-.*\.js$/.test(name));
 const { VIRTUAL_MODULES } = await import(new URL(virtualEntry, chunks));
@@ -340,7 +338,7 @@ test("registered manual updates use one fresh provider session per refresh and s
       assert.equal(model, providerModel);
       assert.match(options.sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
       assert.notEqual(options.sessionId, "user-session-must-not-be-forwarded");
-      assert.equal(options.reasoning, "off");
+      assert.equal(options.reasoning, undefined);
       sessionIds.push(options.sessionId);
       const items = JSON.parse(context.messages[0].content).items;
       return {
@@ -414,7 +412,7 @@ test("manual update converges timed-out batches to single items and saves every 
     const batchSizes = [];
     const attemptsByText = new Map();
     const streamSimple = (_model, context, options) => {
-      assert.equal(options.reasoning, "off");
+      assert.equal(options.reasoning, undefined);
       const items = JSON.parse(context.messages[0].content).items;
       batchSizes.push(items.length);
       for (const { text } of items) attemptsByText.set(text, (attemptsByText.get(text) ?? 0) + 1);
@@ -478,7 +476,7 @@ test("manual update splits an invalid response and saves every entry without a s
     const descriptions = Array.from({ length: 18 }, (_, index) => `Invalid response setting ${index}`);
     const batchSizes = [];
     const streamSimple = (_model, context, options) => {
-      assert.equal(options.reasoning, "off");
+      assert.equal(options.reasoning, undefined);
       const items = JSON.parse(context.messages[0].content).items;
       batchSizes.push(items.length);
       if (items.length > 6) {

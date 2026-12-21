@@ -1,0 +1,28 @@
+{
+  "name": "pi-ui-zh",
+  "version": "0.1.0",
+  "description": "Translate Pi terminal menus into Chinese without changing commands, values, tools, or skills.",
+  "license": "MIT",
+  "author": "goingk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goingk/pi-ui-zh.git"
+  },
+  "homepage": "https://github.com/goingk/pi-ui-zh#readme",
+  "bugs": {
+    "url": "https://github.com/goingk/pi-ui-zh/issues"
+  },
+  "keywords": [
+    "pi",
+    "pi-extension",
+    "translation",
+    "chinese",
+    "tui"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "changelogPath": "./CHANGELOG.md"
+  }
+}

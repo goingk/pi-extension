@@ -35,17 +35,18 @@ export function buildToolResult(
     })
     if (details.globalNote) lines.push('Global note: ' + sanitizeMultiline(details.globalNote))
   } else {
+    let status: string
     if (reason === 'invalid') {
-      lines.push('Invalid input: ' + (outcome.error ?? 'invalid parameters'))
+      status = 'Invalid input: ' + (outcome.error ?? 'invalid parameters')
       uiMessage = '输入无效 · ' + (outcome.message ?? '请检查问卷参数')
     } else if (details.status === 'unavailable') {
-      lines.push(reason === 'no-ui' ? 'No interactive UI.' : 'Questionnaire UI unavailable.')
+      status = reason === 'no-ui' ? 'No interactive UI' : 'Questionnaire UI unavailable'
       uiMessage = reason === 'no-ui' ? '当前模式无法交互' : '问卷界面不可用'
     } else {
-      lines.push(reason === 'aborted' ? 'Aborted.' : 'Cancelled.')
+      status = reason === 'aborted' ? 'Aborted' : 'Cancelled'
       uiMessage = reason === 'aborted' ? '已中止' : '已取消'
     }
-    lines.push('No answers or consent.')
+    lines.push(status + '. No answers or consent.')
     if (questions.length) lines.push('Unanswered: ' + questions.map((_, i) => questionRef(toolCallId, i)).join(', '))
   }
   return { content: [{ type: 'text', text: lines.join('\n') }], details: uiMessage ? { ...details, uiMessage } : details }

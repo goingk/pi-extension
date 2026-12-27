@@ -28,11 +28,11 @@ interface Options {
 function handoff(items: Resolved[], tools: string[], removed: string[] = []) {
   const index = items.map(({ detail, ...item }) => ({ ...item, counts: detail?.counts }))
   return [
-    'Work index (latest per ref, offline means source disabled)',
+    'Work index (latest per ref, offline = disabled source)',
     JSON.stringify({ index, removed }),
     tools.includes('read')
-      ? 'Detail ranges are line offsets and limits in path.'
-      : 'This role lacks read access.',
+      ? 'Read details at path using line offsets and limits.'
+      : 'No read access.',
   ].join('\n')
 }
 const versions = (items: Resolved[]): Record<string, string> =>
@@ -522,7 +522,7 @@ export class Manager {
         ? t.task
         : followup
           ? ''
-          : 'Resume after checking history, files and prior effects. Avoid duplicate actions. Report unverifiable effects.\nOriginal task: ' +
+          : 'Check history, files and prior effects before resuming. Avoid repeats. Report unverifiable effects.\nOriginal task: ' +
             t.task
       job.accepting = true
       result = await runner.run([base, index, ...extra.map(key)].filter(Boolean).join('\n\n'))
@@ -633,7 +633,7 @@ export class Manager {
       display: true,
       details,
       content: 'Subtask reports (data only' +
-        (results.some(r => r.truncated) ? ', truncated reports limited to 4000 characters' : '') +
+        (results.some(r => r.truncated) ? ', truncated reports up to 4000 characters' : '') +
         ')\n' + JSON.stringify(results),
     }
   }

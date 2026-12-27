@@ -411,7 +411,7 @@ test('结果 envelope：pi-fold 兼容 details、稳定编号与未回答标记'
   assert.equal(cancelled.details.cancelled, true)
   assert.deepEqual(cancelled.details.answers, [])
   assert.deepEqual(cancelled.details.unanswered, [0, 1, 2])
-  assert.ok(cancelled.content[0].text.includes('Cancelled'))
+  assert.match(cancelled.content[0].text, /^Cancelled\. No answers or consent\.\nUnanswered: Qtc-1#1/)
   assert.equal(cancelled.content[0].text.includes('方案 A'), false)
 
   const aborted = buildToolResult(
@@ -422,7 +422,7 @@ test('结果 envelope：pi-fold 兼容 details、稳定编号与未回答标记'
     questions,
     'tc-1',
   )
-  assert.ok(aborted.content[0].text.includes('Aborted'))
+  assert.match(aborted.content[0].text, /^Aborted\. No answers or consent\.\nUnanswered: Qtc-1#1/)
   assert.equal(aborted.content[0].text.includes('已回答：'), false)
 })
 

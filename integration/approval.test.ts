@@ -19,6 +19,17 @@ const read = async (a, opts = {}) => {
   assert.equal(model.version, details.version)
   assert.equal(model.listId, details.listId)
   assert.equal(model.detailText, details.workText ?? details.detailText)
+  if (opts.ref || !details.listId) {
+    assert.equal(model.write, undefined)
+  } else {
+    assert.equal(model.write.tool, 'todo_update')
+    assert.equal(model.write.example.version, details.version)
+    if (model.item?.detail || model.items?.some(t => t.detail)) {
+      assert.match(model.write.detail, /section.*itemId.*move_detail/)
+    } else {
+      assert.equal(model.write.detail, undefined)
+    }
+  }
   const summary = (t) => [t.id, t.status, (t.refs ?? []).map((r) => [r.ref, r.version, r.changedSections])]
   assert.deepEqual(model.items?.map(summary), details.items?.map(summary))
   for (const row of model.items ?? []) assert.equal(Object.hasOwn(row, 'ref'), false)

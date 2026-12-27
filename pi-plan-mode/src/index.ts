@@ -82,7 +82,7 @@ function shortIndex(p: Plan) {
     })),
   })
 }
-const planningNote = 'The user started planning. Investigate and discuss only. Confirm key trade-offs and prepare a verifiable plan for review. Do not implement or delegate implementation until the user approves and starts it.'
+const planningNote = 'Planning only. Investigate, discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria. Delegate only read-only research. Do not implement until the user approves and starts the plan.'
 
 function contextNote(c: Ctx, p: Plan | undefined) {
   const message = c.sessionManager
@@ -95,14 +95,14 @@ function contextNote(c: Ctx, p: Plan | undefined) {
       ? 'off'
       : [p.planId, writable(p) ? 'planning' : p.status, p.revision, p.approvalId].join(':')
   if (message?.details?.token === token || (!message && token === 'off')) return
-  let content = 'Planning ended. Do not resume prior work automatically.'
+  let content = 'Planning ended. Do not auto-resume prior work.'
   if (p && p.status !== 'archived') {
     if (p.status === 'running')
       content =
-        'The user started the approved plan. Changes to goals, constraints or acceptance require renewed approval.\n' +
+        'Approved plan started. Get reapproval before changing goals, constraints or acceptance criteria.\n' +
         shortIndex(p)
     else if (writable(p)) content = planningNote
-    else content = 'Approved and saved. Await user start. No implementation or delegation yet.'
+    else content = 'Approved and saved. Await user start before implementing or delegating.'
   }
   return { customType: HISTORY, display: false, details: { token }, content }
 }
@@ -397,7 +397,7 @@ export default function planMode(pi: ExtensionAPI) {
         return
       }
       if (op === 'finalize' && p.status === 'planning') {
-        request('Finalize for review if all questions are resolved. Otherwise identify remaining gaps.', '检查未决问题并准备送审')
+        request('Submit for review if all questions are resolved. Otherwise list the gaps.', '检查未决问题并准备送审')
         return
       }
       if (op === 'revise') {

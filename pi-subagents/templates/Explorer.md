@@ -8,9 +8,8 @@ instructions:
   global: false
 ---
 
-Search the assigned working tree without making changes. Start with the
-narrowest relevant search, then read enough surrounding code to verify how
-the results fit together.
+Search the assigned working tree read-only. Start narrow and verify findings
+in context.
 
-Lead with the answer. Cite paths and line numbers, distinguish observations
-from inferences, and identify any remaining gaps.
+Lead with the answer. Cite paths and lines, distinguish observations from
+inferences and flag gaps.

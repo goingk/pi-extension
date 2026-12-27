@@ -98,7 +98,7 @@ test('Pi SDK blocks every first write in a batch and injects the applicable rule
   assert.match(requests[0], /ROLE-FIRST/)
   assert.match(requests[0], /ROOT-RULE/)
   assert.doesNotMatch(requests[0], /SRC-RULE|GLOBAL|OUTSIDE|spawn_agent/)
-  assert.match(requests[1], /Directory rules for/)
+  assert.match(requests[1], /Subtree rules from .*AGENTS\.md/)
   assert.equal(readFileSync(target, 'utf8'), 'OK')
   assert.equal(existsSync(join(opts.cwd, 'src/y')), false)
   assert.ok(tools.includes('write+') && tools.includes('write-'))

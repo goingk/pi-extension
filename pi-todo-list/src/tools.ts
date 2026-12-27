@@ -19,7 +19,7 @@ const links = {
   parentId: opt(T.Union([str, T.Null()], { description: 'Direct parent or null for root.' })),
   refs: opt(T.Array(T.String({ pattern: '^work:' }), { description: 'External work only. [] unlinks.' })),
 }
-const prerequisites = opt(T.Array(str, { description: 'Direct task IDs in source order. [] clears.' }))
+const prerequisites = opt(T.Array(str, { description: 'Direct prerequisite IDs in source order. [] clears.' }))
 const source = { ref: str, version: str }
 const review = T.Union([
   T.Object({ ...source, evidence: str }, strict),
@@ -31,11 +31,11 @@ const change = T.Union([
     id: opt(T.String({ description: 'Set for requested IDs or same-batch references.' })),
     title: T.String({ description: 'Exact title without the ID.' }),
     dependsOn: prerequisites,
-    goal: opt(T.String({ description: 'Include the outcome assigned to this task. Omit if unspecified. Share only when explicit.' })),
+    goal: opt(T.String({ description: 'Outcome assigned to this task. Omit if unspecified. Share only if explicit.' })),
     ...links, detail: opt(detail),
   }, strict),
   T.Object({
-    op: T.Literal('update', { description: 'Open tasks only. Reopen closed tasks first.' }),
+    op: T.Literal('update', { description: 'Reopen closed tasks before editing.' }),
     id: str, title: opt(str),
     goal: opt(T.String({ description: 'Omit to keep. Use "" only to clear this task\'s goal.' })),
     ...links, dependsOn: prerequisites,
@@ -49,7 +49,7 @@ const change = T.Union([
   T.Object({ op: T.Literal('remove_detail'), id: str, section, itemId: str }, strict),
   T.Object({ op: T.Literal('move_detail', { description: 'Change category, retaining ID and text.' }), id: str, section, itemId: str, to: section }, strict),
   T.Object({
-    op: T.Literal('complete', { description: 'Finish directly or supplement a completion. Skip start unless requested.' }), id: str,
+    op: T.Literal('complete', { description: 'Finish or add evidence after completion. Skip start unless requested.' }), id: str,
     evidence: opt(T.String({ description: 'This task\'s results with exact values and IDs. Required for linked tasks and re-verification.' })),
     reviews: opt(T.Array(review, { minItems: 1, description: 'Changed sources only. Copy ref and current version.' })),
     verifiedVersions: opt(T.Record(str, str, { description: 'Legacy alternative to reviews.' })),
@@ -141,8 +141,11 @@ function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }
 }
 
 const descriptions = {
-  todo_read: 'Read {} first for session todos and version. Use id for a handoff ref. Add section "all" for item IDs, details and evidence.',
-  todo_update: 'Submit exactly the requested steps in one ordered atomic batch. Group each task\'s fields in one add or update. Select the effective revision first. Match each ID and title to its own goal and direct prerequisites. Cross-check repeated dependencies against both records. Copy verbatim text exactly, excluding delimiters. Detail files are read-only. Complete children before parents. Review required means nothing was saved. Check changed sources and resubmit the full batch.',
+  todo_read: 'Read {} first for session todos and version. Use id for a handoff ref, section "all" for item IDs, details and evidence.',
+  todo_update: 'Submit exactly the requested steps in one ordered atomic batch. Group fields per task in one add or update. ' +
+    'Select the effective revision first. Match each ID and title to its own goal and direct prerequisites. Cross-check repeated dependencies against both records. ' +
+    'Copy verbatim text without delimiters. Detail files are read-only. Complete children before parents. ' +
+    '"Review required" means nothing was saved. Check changed sources and resubmit the full batch.',
 }
 const info = { todo_read: '查看待办进度、关联来源和详情', todo_update: '批量更新任务、依赖和验收证据' }
 
@@ -193,10 +196,10 @@ function modelRead(result: ReadSummary) {
       write: {
         tool: 'todo_update',
         example: { version: result.version, changes: [{ op: 'add', id: 'T', title: 'Export', dependsOn: ['A'] }] },
-        fields: 'Use update for edits. Include each assigned goal. A parent or sibling goal applies only if explicitly shared. Omit unchanged fields.',
-        status: 'Omit to preserve. Use pending to pause, unblock to return to pending, reopen before editing closed tasks.',
+        fields: 'Edit with update. Include each assigned goal. Use parent or sibling goals only if explicitly shared. Omit unchanged fields.',
+        status: 'Omit to keep. Use pending to pause, unblock to return to pending, reopen before editing closed tasks.',
         ...((item?.detail || items?.some(t => t.detail)) ? {
-          detail: 'Edit items by section and itemId. Use move_detail to change category without replacing the item.',
+          detail: 'Edit by section and itemId. Use move_detail to change category without replacing the item.',
         } : {}),
       },
     }),

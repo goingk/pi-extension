@@ -115,7 +115,7 @@ export default function subagents(pi: ExtensionAPI) {
   register({
     name: 'spawn_agent',
     label: '派发子任务',
-    description: 'Start a configured role asynchronously. It shares the working directory but has no parent history. Returns id and run. Reports arrive automatically.',
+    description: 'Start a role asynchronously. It shares the working directory but has no parent history. Returns id and run. Reports arrive automatically.',
     parameters: Type.Object(
       {
         role: Type.String({ minLength: 1, description: 'Exact configured role name.' }),
@@ -132,7 +132,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'list_agents',
     label: '查看子任务',
     description:
-      'List roles, limits and branch tasks. With id, return the full report.',
+      'List roles, limits and branch tasks, or get a full report by id.',
     parameters: Type.Object(
       { id: Type.Optional(id), run: Type.Optional(Type.Integer({ minimum: 1, description: 'Run number for id. Defaults to latest.' })) },
       strict,
@@ -145,7 +145,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'send_message',
     label: '补充子任务',
     description:
-      'Queue instructions for an active task or start another run after completion. Queued does not mean processed.',
+      'Message a queued or running task, or start a new run after completion. Queued does not mean processed.',
     parameters: Type.Object({ id, message }, strict),
     async execute(_, p) {
       return output(await get().send(p.id, p.message))
@@ -155,7 +155,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'wait_agent',
     label: '等待子任务',
     description:
-      'Wait for current runs and collect reports. Cancelling the wait leaves tasks running.',
+      'Wait for reports from current runs. Cancelling the wait leaves tasks running.',
     parameters: Type.Object(
       {
         ids: Type.Array(id, { minItems: 1, description: 'Subtasks to wait for.' }),
@@ -171,7 +171,7 @@ export default function subagents(pi: ExtensionAPI) {
   register({
     name: 'stop_agent',
     label: '停止子任务',
-    description: 'Stop a task until explicitly resumed.',
+    description: 'Stop until explicitly resumed.',
     parameters: Type.Object({ id }, strict),
     async execute(_, p) {
       return output(await get().stop(p.id))
@@ -181,7 +181,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'resume_agent',
     label: '恢复子任务',
     description:
-      'Resume a task with its history and reloaded role. Verify any block first. Active runs continue.',
+      'Check blockers first. Resume with history and a reloaded role. Active runs continue.',
     parameters: Type.Object({ id, message: Type.Optional(message) }, strict),
     async execute(_, p) {
       return output(await get().resume(p.id, p.message))

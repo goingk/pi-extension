@@ -25,7 +25,7 @@ const opt = T.Optional,
 const item = T.Object({
   id: opt(id),
   text: opt(s()),
-  ref: opt(s({ description: 'Live decision ID, e.g. D1. Use instead of text.' })),
+  ref: opt(s({ description: 'Live decision ID (e.g. D1) instead of text.' })),
 })
 const items = () => opt(T.Array(T.Union([s(), item])))
 const section = T.Union([T.Literal('constraints'), T.Literal('suggestions'), T.Literal('acceptance')])
@@ -37,7 +37,7 @@ const edits = T.Object({
   dependsOn: opt(T.Array(id, { description: 'Prerequisite task IDs. No cycles.' })),
   baseHash: opt(s({ description: 'Current task detail hash.' })),
   details: opt(T.Object({ constraints: items(), suggestions: items(), acceptance: items() }, {
-    description: 'Create or replace all details. Each item is a string or has text or ref.',
+    description: 'Create or replace all details. Use strings or objects with text or ref.',
   })),
   detailPatch: opt(
     T.Array(
@@ -46,19 +46,19 @@ const edits = T.Object({
         op: T.Union(['add', 'replace', 'remove', 'move'].map((k) => T.Literal(k))),
         section,
         to: opt(section),
-      }, { description: 'Existing details only. Add/replace needs text or ref. Except add, supply item id. Move needs to.' }),
+      }, { description: 'Existing details only. Require id except on add, text or ref on add/replace, and to on move.' }),
     ),
   ),
 })
 const params = T.Object({
   status: T.Union([T.Literal('draft'), T.Literal('ready')]),
-  baseDraft: opt(s({ description: 'Current draft ID. Stale versions reject the batch. Re-read before retrying.' })),
+  baseDraft: opt(s({ description: 'Current draft ID. If stale, the batch fails. Re-read before retrying.' })),
   title: opt(s()),
   goal: opt(s()),
-  body: opt(s({ description: 'Replace all sections with Markdown. Omit sections.' })),
+  body: opt(s({ description: 'Markdown replacing all sections. Omit sections.' })),
   sections: opt(
     T.Array(T.Object({ id, title: opt(s()), body: opt(s()), refs: opt(lines()), remove: opt(T.Boolean()) }), {
-      description: 'S1 etc. Supply title, Markdown body or decision IDs in refs. List all surviving IDs to reorder.',
+      description: 'S1 etc. Set title, Markdown body or refs (decision IDs). List all surviving IDs to reorder.',
     }),
   ),
   constraints: opt(lines()),
@@ -72,11 +72,11 @@ const params = T.Object({
       ref: opt(id),
       remove: opt(T.Boolean()),
     }), {
-      description: 'D1 etc. Set standalone text or link another decision via ref. Optional source records provenance.',
+      description: 'D1 etc. Use standalone text or ref to another decision. Optional source records provenance.',
     }),
   ),
   tasks: opt(T.Array(edits, {
-    description: 'New tasks need a title. Use details or detailPatch. Changing existing details requires baseDraft or baseHash.',
+    description: 'New tasks need a title. Use details or detailPatch, with baseDraft or baseHash for existing details.',
   })),
 })
 const readParams = T.Object({
@@ -170,8 +170,8 @@ export function attachTools(
     exposure: 'model-only',
     executionMode: 'sequential',
     description:
-      'Save key decisions promptly. Keep draft if the user wants further discussion. Otherwise proactively submit ready when the plan is actionable. ' +
-      'ready requests review only and requires title, goal, body or sections, tasks, global and per-task acceptance, open: []. ' +
+      'Save key decisions promptly. Keep draft for further discussion if requested. Otherwise proactively submit ready once actionable. ' +
+      'ready (review only) requires title, goal, body or sections, tasks, global and per-task acceptance, open: []. ' +
       'Merge decisions, sections and tasks by id. Omit to keep, remove to delete. Other arrays replace.',
     renderCall: (args) => new Text(args.status === 'ready' ? '提交方案审阅' : '更新规划草案', 0, 0),
     renderResult,
@@ -202,7 +202,7 @@ export function attachTools(
     label: '查阅方案',
     exposure: 'model-only',
     description:
-      'Read index with baseDraft (default), full plan, section or decision by id, or task by taskId with optional detail section. During planning, ls, grep and find require permission.',
+      'Read index (default, with baseDraft), full plan, section/decision by id or task by taskId (optional section). ls/grep/find views require planning permission.',
     renderCall: () => new Text('查阅方案', 0, 0),
     renderResult,
     parameters: readParams,

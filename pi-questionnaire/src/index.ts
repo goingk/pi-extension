@@ -12,7 +12,7 @@ import { renderAskCall, renderAskResult, runTuiQuestionnaire } from './tui.ts'
 
 export const ASK_USER_QUESTION_TOOL_NAME = 'ask_user_question'
 
-const TOOL_DESCRIPTION = 'Ask 1-4 distinct questions with 2-4 choices each. Custom input is automatic. Answers are JSON strings or arrays for multi-select. Keep Q<callId>#1 references and per-question and global notes. Unanswered, cancelled or unavailable gives no consent.'
+const TOOL_DESCRIPTION = 'Clarify decisions with 1-4 distinct questions, 2-4 choices each. Custom input is automatic. Answers: JSON strings or multi-select arrays. Keep Q<callId>#1 refs, per-question and global notes. Unanswered, cancelled or unavailable: no consent.'
 
 async function executeQuestionnaire(
   toolCallId: string,

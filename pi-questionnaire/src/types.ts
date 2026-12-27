@@ -12,11 +12,11 @@ export const RESERVED_LABELS = ['Other', 'Type something.', 'Next', CUSTOM_OPTIO
 export const OptionSchema = Type.Object({
   label: Type.String({
     maxLength: MAX_LABEL_LENGTH,
-    description: 'Unique choice label. Avoid Other, Type something., Next and custom input labels.',
+    description: 'Unique label. Omit Other, Type something., Next and custom input labels.',
   }),
   description: Type.Optional(Type.String({ description: 'Meaning or trade-off.' })),
   preview: Type.Optional(
-    Type.String({ description: 'Markdown shown on focus.' }),
+    Type.String({ description: 'Markdown on focus.' }),
   ),
 })
 
@@ -31,14 +31,14 @@ export const QuestionSchema = Type.Object({
     maxItems: MAX_OPTIONS,
     description: 'Distinct choices.',
   }),
-  multiSelect: Type.Optional(Type.Boolean({ description: 'Allow multiple answers. Default false.' })),
+  multiSelect: Type.Optional(Type.Boolean({ description: 'Allow multiple choices. Default false.' })),
 })
 
 export const QuestionParamsSchema = Type.Object({
   questions: Type.Array(QuestionSchema, {
     minItems: 1,
     maxItems: MAX_QUESTIONS,
-    description: 'Questions in display order.',
+    description: 'In display order.',
   }),
 })
 

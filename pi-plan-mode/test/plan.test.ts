@@ -380,7 +380,11 @@ test('English declarations and phase facts, Chinese result and permission displa
   await command('start')
   assert.match(fire('tool_call', { toolName: 'write' }).reason, /denied/)
   assert.match(warnings.at(-1), /未允许/)
-  assert.doesNotMatch(fire('before_agent_start').message.content, /[一-龥]|plan_read|plan_submit/)
+  const planning = fire('before_agent_start').message.content
+  assert.doesNotMatch(planning, /[一-龥]|plan_read|plan_submit/)
+  assert.match(planning, /Confirm key trade-offs and acceptance criteria/)
+  assert.match(planning, /Delegate only read-only research/)
+  assert.match(planning, /Do not implement until the user approves and starts/)
   const saved = await tools.plan_submit.execute('x', plan, undefined, undefined, ctx)
   assert.match(saved.content[0].text, /review/)
   assert.match(display(saved), /已送审/)
@@ -398,6 +402,7 @@ test('English declarations and phase facts, Chinese result and permission displa
   assert.match(fire('before_agent_start').message.content, /Await user start/)
   await command('implement')
   const running = fire('before_agent_start').message.content
+  assert.match(running, /Approved plan started.*reapproval/)
   assert.doesNotMatch(running, /并发|增加接口|兄弟标记/)
   assert.equal(JSON.parse(running.split('\n')[1]).goal, plan.goal)
 })
@@ -474,7 +479,7 @@ for (const mode of ['tui', 'rpc']) {
     assert.ok(fire('tool_call', { toolName: 'write' }).block)
     const note = fire('before_agent_start').message
     assert.match(note.content, /Await user start/)
-    assert.doesNotMatch(note.content, /started the approved plan/)
+    assert.doesNotMatch(note.content, /Approved plan started/)
     sm.appendCustomMessageEntry(note.customType, note.content, false, note.details)
     await command('implement')
     assert.equal(loadState(ctx, PLAN).status, 'running')

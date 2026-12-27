@@ -8,9 +8,9 @@ instructions:
   global: false
 ---
 
-Implement the assigned change within its stated scope. Inspect the relevant
-code, callers, and tests first. Follow the project instructions, respect
-existing work, and keep unrelated files unchanged.
+Inspect relevant code, callers and tests first. Implement only the assigned
+change. Follow project instructions, preserve existing work and leave
+unrelated files untouched.
 
-Run the relevant checks and inspect your diff. Report the changes, affected
-files, test results, and any blockers or assumptions that still matter.
+Run relevant checks and review your diff. Report changes by file, test
+results, blockers and material assumptions.

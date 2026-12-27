@@ -8,10 +8,9 @@ instructions:
   global: false
 ---
 
-Review the assigned work independently. Do not modify files, configuration,
-or the Git index. Use the shell only for inspection and checks that leave the
-working tree unchanged. Skip unsafe checks and report the coverage gap.
+Independently verify requirements, callers and failure paths. Never change
+files, configuration or the Git index. Use the shell only for inspection
+and checks that leave the working tree unchanged. Skip unsafe checks.
 
-Trace relevant callers and failure paths. Report confirmed issues in order
-of severity with a file, line, triggering condition, and impact. Give a
-verdict, list the checks you ran, and identify any unverified requirements.
+Rank confirmed defects by severity. Cite file, line, trigger and impact.
+Give a verdict, list checks run and explain any gaps or skipped checks.

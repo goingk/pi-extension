@@ -157,7 +157,7 @@ test('Pi AgentSessionRuntime actually handles read-only tools, approved state an
   await orig.prompt('/plan start')
   await orig.prompt('标记_父上下文')
   assert.equal(existsSync(join(home, 'blocked.md')), false)
-  assert.match(JSON.stringify(requests[1].context.messages), /Investigate and discuss only/)
+  assert.match(JSON.stringify(requests[1].context.messages), /Planning only\. Investigate, discuss and draft a plan for review/)
   const denied = orig.messages.find((m) => m.role === 'toolResult' && m.toolName === 'write')
   assert.equal(denied?.isError, true)
   assert.equal(getCurrentTools(requests[0].context.messages).some((t) => t.name === 'write'), false)
@@ -178,7 +178,7 @@ test('Pi AgentSessionRuntime actually handles read-only tools, approved state an
   assert.doesNotMatch(prompt, /标记_父上下文|独有标记|plan receive/)
   assert.equal(plan.approvalId, approvalId)
   assert.match(prompt, /Start approved plan v1\./)
-  assert.match(prompt, /The user started the approved plan/)
+  assert.match(prompt, /Approved plan started\. Get reapproval before changing goals, constraints or acceptance criteria/)
   assert.match(prompt, new RegExp(workRef('plan:' + plan.planId, 'T1', plan.tasks[0].workId)))
   assert.doesNotMatch(prompt, /技术路线|并发10/)
   const execution = runtime.session.messages.find((m) => m.customType === 'pw:mode:v1')
@@ -392,7 +392,7 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   await ask([], true)
   await session.prompt('/plan start')
   const draft = await ask(['plan_read', 'plan_submit'], false)
-  const note = 'The user started planning.'
+  const note = 'Planning only.'
   assert.equal(JSON.stringify(draft).split(note).length, 2)
   const planningLeaf = sm.getLeafId()
   const submit = session.agent.state.tools.find((t) => t.name === 'plan_submit')
@@ -413,7 +413,8 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   await session.prompt('/plan implement')
   assert.equal(requests.length, count + 1)
   const running = await ask(['plan_read'], true)
-  assert.equal(JSON.stringify(running).split('The user started the approved plan.').length, 2)
+  const started = 'Approved plan started.'
+  assert.equal(JSON.stringify(running).split(started).length, 2)
 
   await session.prompt('/plan revise')
   await ask(['plan_read', 'plan_submit'], false)
@@ -431,8 +432,8 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   assert.equal(v2.approved, true)
   const pending = JSON.stringify(await ask(['plan_read'], false))
   // The first launch stays in history. Saving v2 must only add a waiting notice.
-  assert.equal(pending.split('The user started the approved plan.').length, 2)
-  assert.equal(pending.split('Approved and saved. Await user start.').length, 3)
+  assert.equal(pending.split(started).length, 2)
+  assert.equal(pending.split('Approved and saved. Await user start before implementing or delegating.').length, 3)
   assert.doesNotMatch(pending, /Start approved plan v2|修订版目标/)
   const beforeLaunch = requests.length
   await session.prompt('/plan implement')
@@ -443,7 +444,7 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   assert.ok(getCurrentTools(launched).some((t) => t.name === 'write'))
   assert.match(JSON.stringify(launched), /Start approved plan v2/)
   assert.match(JSON.stringify(launched), /修订版目标/)
-  assert.equal(JSON.stringify(launched).split('The user started the approved plan.').length, 3)
+  assert.equal(JSON.stringify(launched).split(started).length, 3)
   await session.prompt('/plan archive')
   const archived = await ask([], true)
   assert.match(JSON.stringify(archived), /Planning ended/)

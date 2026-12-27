@@ -93,7 +93,7 @@ export function createRules(cwd: string, agentDir: string, policy: Role['instruc
       if (known.get(rule.path) !== rule.content) unseen.push(rule.path)
     }
     if (unseen.length && (tool === 'write' || tool === 'edit')) {
-      return { block: true, reason: 'Write blocked pending new directory rules for ' + unseen.join(', ') }
+      return { block: true, reason: 'Write blocked pending new rules from ' + unseen.join(', ') }
     }
   }
 
@@ -123,7 +123,7 @@ export function createRules(cwd: string, agentDir: string, policy: Role['instruc
     pi.on('context', event => {
       const files = nextRequest()
       if (!files.length) return
-      const content = files.map(file => 'Directory rules for this subtree from ' + file.path + '\n' + file.content).join('\n\n')
+      const content = files.map(file => 'Subtree rules from ' + file.path + '\n' + file.content).join('\n\n')
       event.messages.push({ role: 'custom', customType: 'subagent.rules', display: false, content, timestamp: Date.now() })
     })
   }

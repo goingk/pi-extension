@@ -79,7 +79,9 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
   const tail = sm.buildSessionProjection().messages.at(-1)
   assert.equal(tail.content, note.content)
   assert.match(tail.content, /review/)
-  assert.match(tail.content, /Do not implement or delegate implementation until the user approves and starts/)
+  assert.match(tail.content, /Confirm key trade-offs and acceptance criteria/)
+  assert.match(tail.content, /Delegate only read-only research/)
+  assert.match(tail.content, /Do not implement until the user approves and starts/)
   assert.doesNotMatch(tail.content, /plan_read|plan_submit|[一-龥]/)
   assert.deepEqual(await fire('before_agent_start'), [])
   assert.doesNotMatch(JSON.stringify(tail), /独有标记/)
@@ -283,7 +285,7 @@ test('Plan phase note is independent of optional tools and permissions', async (
   await a.command('plan', 'implement')
   const running = (await a.fire('before_agent_start'))[0].message
   assert.doesNotMatch(running.content, /todo_|ask_user_question|spawn_agent|Explorer|独有标记|技术路线|并发10/)
-  assert.match(running.content, /started the approved plan/)
+  assert.match(running.content, /Approved plan started/)
   const index = JSON.parse(running.content.split('\n')[1])
   const approved = JSON.parse((await a.tool('plan_read')).content[0].text)
   assert.deepEqual(index, {

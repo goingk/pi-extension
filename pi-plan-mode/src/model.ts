@@ -15,9 +15,14 @@ import {
   readDocument,
 } from './common/storage.ts'
 
+import { workRef } from './work-refs.ts'
+
 export const PLAN = 'pw:plan:v1'
-export type Decision = { id: string; text: string; ref?: string }
+export type Decision = { id: string; text: string; source?: string; ref?: string }
+export type Chapter = { id: string; title?: string; body: string; refs: string[] }
 export type Plan = Approved & {
+  explicitTitle?: true
+  sections?: Chapter[]
   body: string
   decisions: Decision[]
   acceptance: string[]
@@ -29,7 +34,6 @@ export type Plan = Approved & {
   draftId: string
   previous?: string
   handoff?: string
-  direct?: boolean
 }
 export type Edit = {
   id: string
@@ -44,11 +48,12 @@ export type Edit = {
 export type Submission = {
   title?: string
   goal?: string
+  sections?: (Partial<Chapter> & { id: string; remove?: boolean })[]
   body?: string
   constraints?: string[]
   acceptance?: string[]
   open?: string[]
-  decisions?: { id: string; text?: string; ref?: string; remove?: boolean }[]
+  decisions?: { id: string; text?: string; source?: string; ref?: string; remove?: boolean }[]
   tasks?: Edit[]
   status?: 'draft' | 'ready'
   baseDraft?: string
@@ -63,7 +68,7 @@ export function begin(ctx: Ctx): Plan {
     approvalId: '',
     approved: false,
     status: 'planning',
-    title: '新计划',
+    title: '',
     body: '',
     goal: '',
     constraints: [],
@@ -75,14 +80,13 @@ export function begin(ctx: Ctx): Plan {
   }
 }
 export function revise(plan: Plan): Plan {
-  if (plan.status === 'archived') throw Error('请从历史版本打开要修订的方案')
+  if (plan.status === 'archived') throw Error('Open the archived plan from history to revise it')
   return {
     ...structuredClone(plan),
     status: 'planning',
     approved: false,
     approvalId: '',
     handoff: undefined,
-    direct: undefined,
     previous: plan.approvalId || plan.previous,
     revision: plan.revision + Number(plan.approved),
     draftId: randomUUID(),
@@ -106,56 +110,108 @@ function line(x: unknown, max = 240) {
   return plain(x, max).replace(/\s+/g, ' ')
 }
 function strings(arr: string[], count = 120) {
-  if (!Array.isArray(arr) || arr.length > count) throw Error('列表过长或格式错误')
+  if (!Array.isArray(arr) || arr.length > count) throw Error('Invalid or oversized list')
   return arr.map((v) => line(v, 1600))
 }
-export function answers(ctx: Ctx) {
-  const out: Record<string, string> = Object.create(null)
-  for (const e of ctx.sessionManager.getBranch()) {
-    if (e.type !== 'message' || e.message.role !== 'toolResult' || e.message.toolName !== 'ask_user_question')
-      continue
-    const m = e.message,
-      d = m.details as any
-    if (m.isError || d?.cancelled || d?.status !== 'answered' || !Array.isArray(d.answers)) continue
-    for (const a of d.answers) {
-      const key = 'Q' + m.toolCallId + '#' + (a.questionIndex + 1)
-      const s = Array.isArray(a.answer) ? a.answer.join('、') : a.answer
-      if (validId(key) && typeof s === 'string' && s.trim())
-        out[key] = line(s + (a.notes ? '（' + a.notes + '）' : ''), 32000)
-    }
-  }
-  return out
+export function chapters(p: Plan): Chapter[] {
+  return p.sections ?? (p.body ? [{ id: 'S1', body: p.body, refs: [] }] : [])
 }
-function resolveDecisions(ctx: Ctx, p: Plan, changes: Submission['decisions']) {
+export function chapterDecisions(p: Plan, chapter: Chapter) {
+  return chapter.refs.map((id) => {
+    const d = p.decisions.find((entry) => entry.id === id)
+    if (!d) throw Error('Missing decision ' + id + ' in ' + chapter.id)
+    return d
+  })
+}
+export function markdownBody(p: Plan) {
+  if (!p.sections) return p.body
+  return p.sections
+    .map((ch) =>
+      [
+        '### ' + ch.id + (ch.title ? ' · ' + ch.title : ''),
+        ch.body,
+        ...chapterDecisions(p, ch).map((d) => '> ' + d.id + ' · ' + d.text),
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    )
+    .join('\n\n')
+}
+function mergeChapters(p: Plan, edits: NonNullable<Submission['sections']>) {
+  const entries = new Map(chapters(p).map((ch) => [ch.id, ch]))
+  const touched = new Set<string>()
+  for (const { id, remove, title, body, refs } of edits) {
+    if (!validId(id) || !/^S[\w.-]+$/.test(id) || touched.has(id))
+      throw Error('Section IDs must be unique and start with S')
+    touched.add(id)
+    if (remove) {
+      if (!entries.delete(id)) throw Error('Section to remove not found')
+      continue
+    }
+    const old = entries.get(id)
+    const ch = {
+      id,
+      title: title === undefined ? old?.title : line(title),
+      body: body === undefined ? (old?.body ?? '') : plain(body, 64000),
+      refs: refs === undefined ? (old?.refs ?? []) : [...new Set(strings(refs))],
+    }
+    if (!ch.body && !ch.refs.length && !ch.title) throw Error('Section requires title, body or refs')
+    entries.set(id, ch)
+  }
+  // An edit listing every surviving chapter can also specify their order.
+  const ids = edits.filter((e) => !e.remove).map((e) => e.id)
+  p.sections = ids.length === entries.size ? ids.map((id) => entries.get(id)!) : [...entries.values()]
+  p.body = ''
+}
+export function affectedSections(before: Plan, after: Plan) {
+  const prior = new Map(before.decisions.map((d) => [d.id, d.text]))
+  return chapters(after).flatMap((ch) => {
+    const changed = chapterDecisions(after, ch)
+      .filter((d) => prior.has(d.id) && prior.get(d.id) !== d.text)
+      .map((d) => d.id)
+    return changed.length
+      ? [{ id: ch.id, title: ch.title, reason: 'Changed decisions: ' + changed.join(', ') }]
+      : []
+  })
+}
+function resolveDecisions(p: Plan, changes: Submission['decisions']) {
   const m = new Map(p.decisions.map((d) => [d.id, d]))
-  const refs = answers(ctx)
+  const refs: Record<string, string> = Object.create(null)
   const changed = new Set<string>()
   for (const d of changes ?? []) {
     if (!validId(d.id) || !/^D[\w.-]+$/.test(d.id) || changed.has(d.id))
-      throw Error('决策编号应以 D 起始且不能重复')
+      throw Error('Decision IDs must be unique and start with D')
     changed.add(d.id)
     if (d.remove) {
-      if (!m.delete(d.id)) throw Error('待删除决策不存在')
+      if (!m.delete(d.id)) throw Error('Decision to remove not found')
       continue
     }
-    if ((d.ref !== undefined) === (d.text !== undefined)) throw Error('每个决策需提供 text 或 ref 之一')
-    m.set(
-      d.id,
-      d.ref !== undefined ? { id: d.id, ref: d.ref, text: '' } : { id: d.id, text: line(d.text, 4000) },
-    )
+    const old = m.get(d.id)
+    const source =
+      d.source === undefined
+        ? (old?.source ?? (old?.ref?.startsWith('Q') ? old.ref : undefined))
+        : d.source === ''
+          ? undefined
+          : line(d.source, 1600)
+    if (d.ref !== undefined) {
+      if (!d.ref.startsWith('D') || d.text !== undefined) throw Error('Use a decision ref or text, never both')
+      m.set(d.id, { id: d.id, ref: d.ref, text: '', source })
+    } else if (d.text !== undefined) m.set(d.id, { id: d.id, text: plain(d.text, 4000), source })
+    else if (old && d.source !== undefined) m.set(d.id, { ...old, source })
+    else throw Error('Missing decision text')
   }
   const visiting = new Set<string>()
   function resolve(id: string): string {
-    if (!validId(id) || visiting.has(id)) throw Error('引用无效或形成循环')
+    if (!validId(id) || visiting.has(id)) throw Error('Invalid or cyclic reference')
     if (Object.hasOwn(refs, id)) return refs[id]
     const d = m.get(id)
-    if (!d) throw Error('引用不可用，请检查当前分支中的决策或问题编号')
+    if (!d) throw Error('Decision reference unavailable on this branch')
     visiting.add(id)
-    if (d.ref) {
-      // A fresh handoff need not carry the questionnaire transcript.
-      if (d.ref.startsWith('Q') && !refs[d.ref] && d.text) refs[d.ref] = d.text
-      d.text = resolve(d.ref)
+    if (d.ref?.startsWith('Q') && d.text) {
+      d.source ??= d.ref
+      delete d.ref
     }
+    if (d.ref) d.text = resolve(d.ref)
     visiting.delete(id)
     return (refs[id] = d.text)
   }
@@ -165,14 +221,14 @@ function resolveDecisions(ctx: Ctx, p: Plan, changes: Submission['decisions']) {
 }
 export function validateGraph(tasks: TaskSpec[]) {
   const lookup = new Map(tasks.map((t) => [t.id, t]))
-  if (lookup.size !== tasks.length || tasks.length > 300) throw Error('任务编号重复或超过 300 项')
+  if (lookup.size !== tasks.length || tasks.length > 300) throw Error('Duplicate task ID or over 300 tasks')
   const seen = new Set<string>(),
     done = new Set<string>()
   function visit(id: string) {
     if (done.has(id)) return
-    if (seen.has(id)) throw Error('任务依赖形成循环')
+    if (seen.has(id)) throw Error('Task dependency cycle')
     const t = lookup.get(id)
-    if (!t) throw Error('依赖的任务不存在')
+    if (!t) throw Error('Task dependency not found')
     seen.add(id)
     for (const next of t.dependsOn) visit(next)
     seen.delete(id)
@@ -180,14 +236,26 @@ export function validateGraph(tasks: TaskSpec[]) {
   }
   for (const t of tasks) visit(t.id)
 }
+// Older drafts stored the UI placeholder as the title without recording its origin.
+// An approved version had to be named, and revisions inherit that title.
+function planTitle(p: Plan) {
+  return p.title === '新计划' && !p.explicitTitle && !p.approved && !p.previous ? '' : p.title
+}
+
 export function check(ctx: Ctx, p: Plan) {
-  if (!p.title || p.title === '新计划' || !p.goal || !p.body || !p.acceptance.length || !p.tasks.length)
-    throw Error('定稿需要标题、目标、方案正文、任务和验收条件')
-  if (p.open.length) throw Error('仍有未决问题，先澄清并更新 open')
+  if (
+    !planTitle(p) ||
+    !p.goal ||
+    !chapters(p).some((ch) => ch.body || ch.refs.length) ||
+    !p.acceptance.length ||
+    !p.tasks.length
+  )
+    throw Error('Ready requires title, goal, body, tasks and acceptance')
+  if (p.open.length) throw Error('Resolve open questions before review')
   validateGraph(p.tasks)
   for (const t of p.tasks) {
     if (t.detail) readDocument(ctx, t.detail)
-    if (!t.detail || !t.detail.counts.acceptance) throw Error('请为 ' + t.id + ' 补充验收细节后定稿')
+    if (!t.detail || !t.detail.counts.acceptance) throw Error('Missing acceptance for ' + t.id)
   }
 }
 function compare(ctx: Ctx, prev: Plan, p: Plan) {
@@ -197,13 +265,14 @@ function compare(ctx: Ctx, prev: Plan, p: Plan) {
     ['title', '标题'],
     ['goal', '目标'],
     ['constraints', '全局约束'],
-    ['body', '方案'],
     ['acceptance', '验收条件'],
   ] as const)
     if (diff(prev[k], p[k])) result.push('更新' + name)
+  if (diff(chapters(prev), chapters(p))) result.push('更新方案')
   for (const d of p.decisions) {
     const old = prev.decisions.find((x) => x.id === d.id)
-    if (!old || diff(d, old)) result.push(d.id + ' ' + (old ? old.text + ' → ' : '新增 ') + d.text)
+    if (!old || old.text !== d.text) result.push(d.id + ' ' + (old ? old.text + ' → ' : '新增 ') + d.text)
+    else if (old.source !== d.source || old.ref !== d.ref) result.push(d.id + ' 更新来源或引用')
   }
   for (const d of prev.decisions) if (!p.decisions.some((x) => x.id === d.id)) result.push('删除决策 ' + d.id)
   for (const t of p.tasks) {
@@ -211,14 +280,7 @@ function compare(ctx: Ctx, prev: Plan, p: Plan) {
     if (!old) result.push('新增 ' + t.id + ' ' + t.title)
     else if (diff(t, old)) {
       const changed = changedSections(ctx, old.detail, t.detail).map((k) => labels[k])
-      result.push(
-        t.id +
-          ' ' +
-          t.title +
-          ' 已修改' +
-          (changed.length ? ' · ' + changed.join('、') : '') +
-          '，执行者将收到通知，旧结果需复验',
-      )
+      result.push(t.id + ' ' + t.title + ' 已修改' + (changed.length ? ' · ' + changed.join('、') : ''))
     }
   }
   for (const t of prev.tasks)
@@ -226,49 +288,54 @@ function compare(ctx: Ctx, prev: Plan, p: Plan) {
   return result
 }
 export function submit(ctx: Ctx, original: Plan, args: Submission): Plan {
-  if (!['planning', 'ready'].includes(original.status)) throw Error('请先由用户进入规划或修订状态')
-  if (args.baseDraft && args.baseDraft !== original.draftId) throw Error('草案已更新，请重新读取')
+  if (!['planning', 'ready'].includes(original.status)) throw Error('User must start planning or revision first')
+  if (args.baseDraft !== undefined && args.baseDraft !== original.draftId)
+    throw Error('Stale draft. Read again')
   const p = structuredClone(original)
-  if (args.title !== undefined) p.title = line(args.title)
+  if (args.title !== undefined) {
+    p.title = line(args.title)
+    p.explicitTitle = true
+  }
   if (args.goal !== undefined) p.goal = line(args.goal, 1600)
-  if (args.body !== undefined) p.body = plain(args.body, 64000)
+  if (args.body !== undefined) {
+    if (args.sections !== undefined) throw Error('Use either body or sections')
+    p.body = plain(args.body, 64000)
+    delete p.sections
+  }
   for (const k of ['constraints', 'acceptance', 'open'] as const)
     if (args[k] !== undefined) p[k] = strings(args[k])
-  const refs = resolveDecisions(ctx, p, args.decisions)
-  // Preserve question references already approved in a different source session.
-  for (const t of p.tasks) {
-    if (!t.detail?.refs.some((r) => r.startsWith('Q') && !refs[r])) continue
-    for (const it of Object.values(readDocument(ctx, t.detail)).flat())
-      if (it.ref?.startsWith('Q') && !refs[it.ref]) refs[it.ref] = it.text
-  }
+  const refs = resolveDecisions(p, args.decisions)
+  if (args.sections) mergeChapters(p, args.sections)
+  for (const ch of chapters(p)) chapterDecisions(p, ch)
   const before = new Map(original.decisions.map((d) => [d.id, d.text]))
   const touched = new Set<string>()
   for (const change of args.tasks ?? []) {
     const id = change.id
-    if (!validId(id) || touched.has(id)) throw Error('任务编号无效或重复')
+    if (!validId(id) || touched.has(id)) throw Error('Invalid or duplicate task ID')
     touched.add(id)
     const existing = p.tasks.find((t) => t.id === id)
     if (change.remove) {
-      if (!existing) throw Error('待删除任务不存在')
+      if (!existing) throw Error('Task to remove not found')
       p.tasks = p.tasks.filter((t) => t.id !== id)
       continue
     }
-    const task: TaskSpec = existing ?? { id, title: line(change.title), dependsOn: [] }
+    const task: TaskSpec = existing ?? { id, workId: randomUUID(), title: line(change.title), dependsOn: [] }
     if (change.title !== undefined) task.title = line(change.title)
     if (change.goal !== undefined) task.goal = line(change.goal, 1600)
     if (change.dependsOn !== undefined) task.dependsOn = [...new Set(strings(change.dependsOn, 300))]
-    if (change.details && change.detailPatch) throw Error('详情替换与增量修改不能同时提交')
+    if (change.details && change.detailPatch) throw Error('Use either details or detailPatch')
     if (
       task.detail &&
       (change.details || change.detailPatch) &&
       !change.baseHash &&
       args.baseDraft !== original.draftId
     )
-      throw Error('更新已有详情请提供当前 baseDraft 或 baseHash')
-    if (change.baseHash && change.baseHash !== task.detail?.hash) throw Error('详情已更新，请重新读取')
+      throw Error('Existing details require current baseDraft or baseHash')
+    if (change.baseHash !== undefined && change.baseHash !== task.detail?.hash)
+      throw Error('Stale details. Read again')
     if (change.details) task.detail = makeDetail(ctx, change.details, refs, task.detail)
     if (change.detailPatch) {
-      if (!task.detail) throw Error('新任务先用 details 创建条目')
+      if (!task.detail) throw Error('Create details before patching')
       task.detail = patchDetail(ctx, task.detail, change.detailPatch, refs)
     }
     if (!existing) p.tasks.push(task)
@@ -290,35 +357,35 @@ export function submit(ctx: Ctx, original: Plan, args: Submission): Plan {
   if (p.status === 'ready') check(ctx, p)
   return p
 }
-export function toApproved(p: Plan): Approved {
-  const { planId, approvalId, revision, title, goal, constraints, tasks } = p
-  return structuredClone({ planId, approvalId, revision, title, goal, constraints, tasks })
-}
 export function indexOfPlan(p: Plan) {
-  const { title, goal, revision, status, planId, draftId, open, acceptance, tasks, constraints } = p
+  const { goal, revision, status, planId, draftId, open, acceptance, tasks, constraints } = p
   return {
-    title,
+    title: planTitle(p),
     goal,
     revision,
     status,
     planId,
     draftId,
+    baseDraft: draftId,
     open,
     constraints,
     acceptance,
-    tasks,
+    tasks: tasks.map(({ workId, ...task }) =>
+      p.approved && p.approvalId ? { ...task, ref: workRef('plan:' + planId, task.id, workId) } : task,
+    ),
+    sections: chapters(p).map(({ id, title, refs }) => ({ id, title, refs })),
     decisions: p.decisions.map((d) => d.id),
   }
 }
 export function toMarkdown(ctx: Ctx, p: Plan, full: boolean) {
-  const out = ['# ' + p.title, '', '版本 ' + p.revision, '', p.goal, '', '## 实施方案', '', p.body]
+  const out = ['# ' + p.title, '', '版本 ' + p.revision, '', p.goal, '', '## 实施方案', '', markdownBody(p)]
   function list(name: string, lines: string[]) {
     if (lines.length) out.push('', '## ' + name, '', ...lines.map((t) => '- ' + t))
   }
   list('全局约束', p.constraints)
   list(
     '决策',
-    p.decisions.map((d) => d.id + ' · ' + d.text),
+    p.decisions.map((d) => d.id + ' · ' + d.text + (d.source ? '（来源 ' + d.source + '）' : '')),
   )
   list('未决问题', p.open)
   out.push('', '## 任务与依赖')

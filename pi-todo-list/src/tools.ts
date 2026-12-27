@@ -1,104 +1,229 @@
 import { Type as T } from 'typebox'
+import { Value } from 'typebox/value'
+import { Text } from '@earendil-works/pi-tui'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import { applyChanges, readTodo, type TodoCtx } from './core.ts'
-import { renderReadText, renderUpdateText } from './render.ts'
-import type { Section, UpdateInput } from './types.ts'
+import { applyChanges, operation, readTodo } from './core.ts'
+import { errorZh, renderReadText, renderUpdateText, safeText } from './render.ts'
+import type { Patch, ReadSummary, Section, TaskChange, TaskSummary, UpdateInput, UpdateResult } from './types.ts'
 
-const optional = T.Optional
-const sectionSchema = T.Union([T.Literal('constraints'), T.Literal('suggestions'), T.Literal('acceptance')])
-const opSchema = T.Union([
-  T.Literal('add'),
-  T.Literal('update'),
-  T.Literal('complete'),
-  T.Literal('start'),
-  T.Literal('block'),
-  T.Literal('unblock'),
-  T.Literal('cancel'),
-  T.Literal('reopen'),
-  T.Literal('assign'),
-  T.Literal('unassign'),
-  T.Literal('remove'),
-  T.Literal('status'),
-  T.Literal('archive'),
-  T.Literal('clear'),
-  T.Literal('restore'),
+const str = T.String()
+const opt = T.Optional
+const strict = { additionalProperties: false }
+const section = T.String({ enum: ['constraints', 'suggestions', 'acceptance'] })
+const detail = T.Object({
+  constraints: opt(T.Array(str)),
+  suggestions: opt(T.Array(str)),
+  acceptance: opt(T.Array(str)),
+}, { ...strict, description: 'Initial rules. Item IDs are automatic.' })
+const links = {
+  parentId: opt(T.Union([str, T.Null()], { description: 'Direct parent or null for root.' })),
+  refs: opt(T.Array(T.String({ pattern: '^work:' }), { description: 'External work only. [] unlinks.' })),
+}
+const prerequisites = opt(T.Array(str, { description: 'Direct task IDs in source order. [] clears.' }))
+const source = { ref: str, version: str }
+const review = T.Union([
+  T.Object({ ...source, evidence: str }, strict),
+  T.Object({ ...source, reason: T.String({ description: 'Why inapplicable' }) }, strict),
 ])
-const detailItemSchema = T.Object({
-  id: optional(T.String()),
-  text: optional(T.String()),
-  ref: optional(T.String()),
-})
-const itemsSchema = optional(T.Array(T.Union([T.String(), detailItemSchema])))
-const detailInputSchema = T.Object({
-  constraints: itemsSchema,
-  suggestions: itemsSchema,
-  acceptance: itemsSchema,
-})
-const patchSchema = T.Object({
-  op: T.Union([T.Literal('add'), T.Literal('remove'), T.Literal('replace'), T.Literal('move')]),
-  section: sectionSchema,
-  id: optional(T.String()),
-  text: optional(T.String()),
-  ref: optional(T.String()),
-  to: optional(sectionSchema),
-})
-const statusSchema = T.Union([
-  T.Literal('pending'),
-  T.Literal('in_progress'),
-  T.Literal('blocked'),
-  T.Literal('completed'),
-  T.Literal('cancelled'),
+const change = T.Union([
+  T.Object({
+    op: T.Literal('add'),
+    id: opt(T.String({ description: 'Set for requested IDs or same-batch references.' })),
+    title: T.String({ description: 'Exact title without the ID.' }),
+    dependsOn: prerequisites,
+    goal: opt(T.String({ description: 'Include the outcome assigned to this task. Omit if unspecified. Share only when explicit.' })),
+    ...links, detail: opt(detail),
+  }, strict),
+  T.Object({
+    op: T.Literal('update', { description: 'Open tasks only. Reopen closed tasks first.' }),
+    id: str, title: opt(str),
+    goal: opt(T.String({ description: 'Omit to keep. Use "" only to clear this task\'s goal.' })),
+    ...links, dependsOn: prerequisites,
+    status: opt(T.String({
+      enum: ['pending', 'in_progress', 'blocked'],
+      description: 'Checks status at this step. Use a separate operation to change it.',
+    })),
+  }, strict),
+  T.Object({ op: T.Literal('add_detail'), id: str, section, text: str }, strict),
+  T.Object({ op: T.Literal('replace_detail'), id: str, section, itemId: str, text: str }, strict),
+  T.Object({ op: T.Literal('remove_detail'), id: str, section, itemId: str }, strict),
+  T.Object({ op: T.Literal('move_detail', { description: 'Change category, retaining ID and text.' }), id: str, section, itemId: str, to: section }, strict),
+  T.Object({
+    op: T.Literal('complete', { description: 'Finish directly or supplement a completion. Skip start unless requested.' }), id: str,
+    evidence: opt(T.String({ description: 'This task\'s results with exact values and IDs. Required for linked tasks and re-verification.' })),
+    reviews: opt(T.Array(review, { minItems: 1, description: 'Changed sources only. Copy ref and current version.' })),
+    verifiedVersions: opt(T.Record(str, str, { description: 'Legacy alternative to reviews.' })),
+  }, strict),
+  T.Object({ op: T.Literal('block'), id: str, reason: opt(str) }, strict),
+  T.Object({ op: T.String({ enum: ['start', 'pending', 'unblock', 'cancel', 'reopen', 'remove'] }), id: str }, strict),
+  T.Object({ op: T.String({ enum: ['archive', 'clear'], description: 'Archive the active list.' }) }, strict),
+  T.Object({ op: T.Literal('restore'), listId: str }, strict),
 ])
-const changeSchema = T.Object({
-  op: opSchema,
-  id: optional(T.String({ description: '任务编号' })),
-  title: optional(T.String({ description: '任务标题（add/update）' })),
-  goal: optional(T.String({ description: '任务目标（add/update，空串清除）' })),
-  parentId: optional(T.Union([T.String(), T.Null()], { description: '上级任务编号；null 表示根任务' })),
-  dependsOn: optional(T.Array(T.String(), { description: '依赖任务编号列表' })),
-  detail: optional(detailInputSchema),
-  detailPatch: optional(T.Array(patchSchema)),
-  agentId: optional(
-    T.Union([T.String(), T.Null()], { description: 'assign 执行者标识；空串或 null 解除分派' }),
-  ),
-  reason: optional(T.String({ description: 'block 阻塞原因' })),
-  evidence: optional(T.String({ description: '完成已批准任务必填的独立验收证据' })),
-  status: optional(statusSchema),
-  listId: optional(T.String({ description: 'restore 使用的历史清单编号' })),
-})
-
 const readParams = T.Object({
-  id: optional(T.String({ description: '只读取单个任务摘要；配合 detail/section 读取该任务详情正文' })),
-  detail: optional(T.Boolean({ description: 'true 时从本地详情文件读取正文；默认仅返回索引与分类数量' })),
-  section: optional(sectionSchema),
-  includeHistory: optional(T.Boolean({ description: '包含历史清单摘要' })),
-})
-
+  id: opt(T.String({ description: 'Local task. Required with section or ref.' })),
+  section: opt(T.String({ enum: ['constraints', 'suggestions', 'acceptance', 'all'] })),
+  ref: opt(T.String({ description: 'Exact refs[].ref for a linked source.' })),
+  includeHistory: opt(T.Boolean()),
+}, strict)
 const updateParams = T.Object({
-  version: optional(
-    T.Integer({
-      description: '读取待办时的版本号；update/remove/archive/clear/restore 必填，修订后完成待复验任务也必填',
+  version: opt(T.Integer({ description: 'Latest todo_read version. Required for edits, remove, archive, clear, restore and re-verification.' })),
+  changes: T.Array(change, { minItems: 1, description: 'Up to 100 changes. Consecutive detail edits per task count as one.' }),
+}, strict)
+
+// Accept earlier calls without advertising a second, overlapping way to request details.
+function prepareRead(args: any) {
+  if (typeof args?.detail !== 'boolean') return args
+  const { detail, ...fields } = args
+  return detail && !fields.section ? { ...fields, section: 'all' } : fields
+}
+
+function prepare(args: any) {
+  if (args?.version !== undefined && !Number.isSafeInteger(args.version))
+    throw Error('Invalid version')
+  if (!Array.isArray(args?.changes)) throw Error('Missing changes')
+  const updated = { ...args, changes: args.changes.map((row: any) => {
+    if (row?.op !== 'status') return row
+    const { status, ...fields } = row
+    return { ...fields, op: operation(row) }
+  }) }
+  // Pi coerces booleans and fractions to integers, and null to string values.
+  // Check the original JSON before that can change evidence or list versions.
+  if (!Value.Check(updateParams, updated)) {
+    const i = updated.changes.findIndex((r: unknown) => !Value.Check(change, r))
+    if (i < 0) throw Error('Invalid batch. Supply version and a non-empty changes array')
+    const row = updated.changes[i]
+    const schema = change.anyOf.find(s => Value.Check(s.properties.op, row?.op))
+    const issue = schema && [...Value.Errors(schema, row)][0]
+    const why = issue ? (issue.instancePath + ' ' + issue.message).trim() : 'Unknown operation'
+    const hint = row?.detail && Object.hasOwn(row.detail, 'goal') ? 'Put goal next to title, outside detail.'
+      : Array.isArray(row?.refs) && row.refs.some((r: unknown) => typeof r === 'string' && !r.startsWith('work:'))
+        ? 'Use dependsOn for prerequisite task IDs. Only external work: references go in refs.'
+        : why
+    throw Error('Change ' + (i + 1) + ': Invalid arguments: ' + hint)
+  }
+  return updated
+}
+
+// The public list is flat. Fold consecutive item edits into the corresponding
+// logical update, preserving both operation order and the 100-change budget.
+type DetailEdit = {
+  op: 'add_detail' | 'replace_detail' | 'remove_detail' | 'move_detail'
+  id: string
+  section: Section
+  itemId?: string
+  to?: Section
+  text?: string
+}
+
+function isDetail(row: TaskChange | DetailEdit): row is DetailEdit {
+  return ['add_detail', 'replace_detail', 'remove_detail', 'move_detail'].includes(row.op)
+}
+
+function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }) {
+  const changes: UpdateInput['changes'] = []
+  const groups: number[] = []
+  for (const row of input.changes) {
+    if (!isDetail(row)) {
+      if ('detailPatch' in row) throw Error('Use detail operations for item edits')
+      groups.push(changes.length)
+      changes.push({ ...row })
+      continue
+    }
+    const { op, id, itemId, ...fields } = row
+    const prev = changes.at(-1)
+    const update: TaskChange = prev?.op === 'update' && prev.id === id ? prev : { op: 'update', id }
+    if (update !== prev) changes.push(update)
+    groups.push(changes.length - 1)
+    update.detailPatch ??= []
+    update.detailPatch.push({ op: op.slice(0, -7), ...fields, ...(itemId !== undefined ? { id: itemId } : {}) } as Patch)
+  }
+  return { input: { ...input, changes }, groups }
+}
+
+const descriptions = {
+  todo_read: 'Read {} first for session todos and version. Use id for a handoff ref. Add section "all" for item IDs, details and evidence.',
+  todo_update: 'Submit exactly the requested steps in one ordered atomic batch. Group each task\'s fields in one add or update. Select the effective revision first. Match each ID and title to its own goal and direct prerequisites. Cross-check repeated dependencies against both records. Copy verbatim text exactly, excluding delimiters. Detail files are read-only. Complete children before parents. Review required means nothing was saved. Check changed sources and resubmit the full batch.',
+}
+const info = { todo_read: '查看待办进度、关联来源和详情', todo_update: '批量更新任务、依赖和验收证据' }
+
+function registerInfo(pi: ExtensionAPI) {
+  let off: (() => void) | undefined
+  let active = false
+  const bind = () => {
+    if (active) return
+    active = true
+    off = pi.events?.on?.('pi:tool-info:zh', (event: any) => {
+      if (typeof event?.reply !== 'function') return
+      const tools = pi.getAllTools?.()
+      const entries = Object.entries(info).filter(([name]) => {
+        if (!tools) return true
+        const matches = tools.filter((tool) => tool.name === name)
+        return matches.length === 1 && matches[0].description === descriptions[name as keyof typeof info]
+      })
+      if (entries.length) event.reply(Object.fromEntries(entries))
+    })
+  }
+  bind()
+  pi.on?.('session_shutdown', () => {
+    if (typeof off !== 'function') return
+    off()
+    off = undefined
+    active = false
+  })
+  pi.on?.('session_start', bind)
+}
+
+function modelTask({ statusLabel, detailText, warnings, detailError, id, title, goal, parentId, dependsOn, ...task }: TaskSummary) {
+  return { id, title, goal: goal ?? '', parentId: parentId ?? null, dependsOn, ...task, refs: task.refs ?? [], detail: task.detail ?? null, ...(warnings?.length ? { warnings } : {}) }
+}
+
+function modelRead(result: ReadSummary) {
+  const { stateKey, item, items, warnings, workText, workBodyStart, workHeaderZh, counts, title, goal, ...data } = result
+  return JSON.stringify({
+    ...data,
+    title: result.source === 'manual' && title === '待办清单' ? undefined : title,
+    goal: result.source === 'manual' && goal === '独立任务清单' ? undefined : goal,
+    item: item && modelTask(item),
+    // A task's own handoff ref is available by id. It is not a linked requirement.
+    items: items?.map(row => {
+      const { ref, refs, ...summary } = modelTask(row)
+      return refs.length ? { ...summary, refs } : summary
     }),
-  ),
-  changes: T.Array(changeSchema, { description: '按顺序原子执行的待办变更；任一项校验失败则整批不保存' }),
-})
+    ...(result.ref || !result.listId ? {} : {
+      write: {
+        tool: 'todo_update',
+        example: { version: result.version, changes: [{ op: 'add', id: 'T', title: 'Export', dependsOn: ['A'] }] },
+        fields: 'Use update for edits. Include each assigned goal. A parent or sibling goal applies only if explicitly shared. Omit unchanged fields.',
+        status: 'Omit to preserve. Use pending to pause, unblock to return to pending, reopen before editing closed tasks.',
+        ...((item?.detail || items?.some(t => t.detail)) ? {
+          detail: 'Edit items by section and itemId. Use move_detail to change category without replacing the item.',
+        } : {}),
+      },
+    }),
+    history: result.history?.map((h) => ({ ...h, title: h.source === 'manual' && h.title === '待办清单' ? undefined : h.title })),
+  })
+}
+
+function failure(content: { type: string; text?: string }[]) {
+  return new Text(errorZh(content.find((c) => c.type === 'text')?.text), 0, 0)
+}
 
 export function registerTools(pi: ExtensionAPI): void {
   pi.registerTool({
     name: 'todo_read',
     label: '读取待办',
     exposure: 'direct',
-    description:
-      '读取当前待办清单摘要、进度、版本与详情索引；默认不返回详情正文。传 id + detail:true 或 section 时从本地详情文件读取正文；includeHistory 查看历史清单。',
+    description: descriptions.todo_read,
     parameters: readParams,
-    async execute(_callId, args: any, _signal, _onUpdate, ctx) {
-      const result = readTodo(pi, ctx as TodoCtx, {
-        id: args.id,
-        detail: args.detail === true,
-        section: args.section as Section | undefined,
-        includeHistory: args.includeHistory === true,
-      })
-      return { content: [{ type: 'text' as const, text: renderReadText(result) }], details: result }
+    prepareArguments: prepareRead,
+    async execute(_callId, args, _signal, _onUpdate, ctx) {
+      const options = args.section === 'all' ? { ...args, section: undefined, detail: true } : args
+      const details = readTodo(pi, ctx, options as Parameters<typeof readTodo>[2])
+      return { content: [{ type: 'text', text: modelRead(details) }], details }
+    },
+    renderCall: (args) => new Text('读取待办 ' + safeText(args?.id), 0, 0),
+    renderResult({ details, content }, _, _theme, ctx) {
+      return ctx?.isError || !details ? failure(content) : new Text(renderReadText(details as ReadSummary), 0, 0)
     },
   })
   pi.registerTool({
@@ -106,16 +231,37 @@ export function registerTools(pi: ExtensionAPI): void {
     label: '更新待办',
     exposure: 'direct',
     executionMode: 'sequential',
-    description:
-      '批量更新待办清单：add 创建（可在 parentId 下增补子任务，允许独立任务）、update 局部修改（需 version）、complete/start/block/unblock/cancel/reopen 跟踪状态、assign 分派执行者、remove 移除手动任务、archive/clear/restore 管理清单。已批准计划任务只能跟踪状态；完成已批准任务必须提供 evidence，修订后待复验任务须携当前 version 与新证据。修改已有任务时旧 version 会被拒绝。',
+    description: descriptions.todo_update,
     parameters: updateParams,
-    async execute(_callId, args: any, _signal, _onUpdate, ctx) {
-      const result = applyChanges(
-        pi,
-        ctx as TodoCtx,
-        { version: args.version, changes: args.changes } as UpdateInput,
-      )
-      return { content: [{ type: 'text' as const, text: renderUpdateText(result) }], details: result }
+    prepareArguments: prepare,
+    async execute(_callId, args, _signal, _onUpdate, ctx) {
+      const source = args as Parameters<typeof batch>[0]
+      const { input, groups } = batch(source)
+      let details: UpdateResult
+      try {
+        details = applyChanges(pi, ctx, input)
+      } catch (error) {
+        // Locate rejected logical updates in the public (unfolded) request.
+        if (error instanceof Error && error.message.startsWith('Change '))
+          error.message = error.message.replace(/^Change (\d+) /, (s, n) => {
+            const first = groups.indexOf(Number(n) - 1)
+            const last = groups.lastIndexOf(Number(n) - 1)
+            return first < 0 ? s : 'Change ' + (first + 1) + (last > first ? '-' + (last + 1) : '') + ' '
+          })
+        throw error
+      }
+      // Report the submitted operations in order. The UI shows logical changes.
+      const applied = source.changes.map((entry, i) => {
+        const { warning, ...row } = details.applied[groups[i]]
+        if (isDetail(entry)) return { op: entry.op, id: entry.id, itemId: entry.itemId }
+        return row
+      })
+      return { content: [{ type: 'text', text: JSON.stringify({ ...details, applied }) }], details }
+    },
+    renderCall: () => new Text('更新待办', 0, 0),
+    renderResult({ details, content }, _, _theme, ctx) {
+      return ctx?.isError || !details ? failure(content) : new Text(renderUpdateText(details as UpdateResult), 0, 0)
     },
   })
+  registerInfo(pi)
 }

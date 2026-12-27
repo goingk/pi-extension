@@ -1,7 +1,7 @@
 {
   "name": "pi-todo-list",
   "version": "0.1.0",
-  "description": "Track tasks, dependencies, delegation and completion evidence in Pi.",
+  "description": "Track tasks, dependencies, work references and completion evidence in Pi.",
   "keywords": [
     "pi",
     "pi-extension"

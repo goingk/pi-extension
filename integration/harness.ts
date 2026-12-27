@@ -5,7 +5,7 @@ import {
   createExtensionRuntime,
   discoverAndLoadExtensions,
 } from 'pi-test/extensions/loader.js'
-import { mkdirSync, mkdtempSync, rmSync, cpSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { after } from 'node:test'
@@ -14,7 +14,7 @@ import { PLAN } from '../pi-plan-mode/src/model.ts'
 
 export const home = mkdtempSync(join(tmpdir(), 'pw-session-'))
 process.env.PI_CODING_AGENT_DIR = home
-cpSync('../pi-todo-list/agents', join(home, 'agents'), { recursive: true })
+
 after(() => rmSync(home, { recursive: true, force: true }))
 
 export const sample = {
@@ -80,6 +80,8 @@ export async function harness(factories, sm = SessionManager.inMemory(home), sta
     appendEntry: (key, data) => sm.appendCustomEntry(key, data),
     sendUserMessage: (m) => messages.push(m),
     sendMessage: append,
+    setActiveTools: () => {},
+    getCommands: () => [],
     getActiveTools: () => [...tools.keys(), 'read'],
     getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }],
   })
@@ -104,18 +106,6 @@ export async function harness(factories, sm = SessionManager.inMemory(home), sta
   async function command(name, args = '') {
     return commands.get(name).handler(args, ctx)
   }
-  function mock(cmd, fn) {
-    const channel = 'subagents:rpc:' + cmd
-    return events.on(channel, async (req) => {
-      const reply = channel + ':reply:' + req.requestId
-      try {
-        const data = await fn(req)
-        events.emit(reply, { success: true, data })
-      } catch (e) {
-        events.emit(reply, { success: false, error: e.message })
-      }
-    })
-  }
   const api = {
     sm,
     runtime,
@@ -128,7 +118,6 @@ export async function harness(factories, sm = SessionManager.inMemory(home), sta
     tool,
     command,
     events,
-    mock,
     append,
     plan: () => loadState(ctx, PLAN),
     errors: () => notices.filter((n) => n.level === 'error'),

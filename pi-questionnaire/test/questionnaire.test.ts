@@ -385,9 +385,9 @@ test('结果 envelope：pi-fold 兼容 details、稳定编号与未回答标记'
   assert.ok(text.includes('需要哪些功能？'))
   assert.ok(text.includes('方案 A'))
   assert.ok(text.includes('功能甲'))
-  assert.ok(text.includes('单题备注：备注一'))
-  assert.ok(text.includes('全局备注：全局备注'))
-  assert.ok(text.includes('（未回答）'))
+  assert.ok(text.includes('Note: 备注一'))
+  assert.ok(text.includes('Global note: 全局备注'))
+  assert.ok(text.includes('Unanswered'))
   assert.ok(text.includes('Qtc-1#3'))
   assert.equal(text.includes(ESC), false)
   assert.equal(text.includes(BEL), false)
@@ -411,7 +411,7 @@ test('结果 envelope：pi-fold 兼容 details、稳定编号与未回答标记'
   assert.equal(cancelled.details.cancelled, true)
   assert.deepEqual(cancelled.details.answers, [])
   assert.deepEqual(cancelled.details.unanswered, [0, 1, 2])
-  assert.ok(cancelled.content[0].text.includes('取消'))
+  assert.ok(cancelled.content[0].text.includes('Cancelled'))
   assert.equal(cancelled.content[0].text.includes('方案 A'), false)
 
   const aborted = buildToolResult(
@@ -422,7 +422,7 @@ test('结果 envelope：pi-fold 兼容 details、稳定编号与未回答标记'
     questions,
     'tc-1',
   )
-  assert.ok(aborted.content[0].text.includes('中止'))
+  assert.ok(aborted.content[0].text.includes('Aborted'))
   assert.equal(aborted.content[0].text.includes('已回答：'), false)
 })
 
@@ -470,14 +470,16 @@ test('RPC：原生 select/input 完成单选、自定义与多选', async () => 
 })
 
 test('RPC 在提交前支持逐题、全局备注，并保留未答题号', async () => {
-  const picks = ['1', '暂不回答', '备注 · 第 1 题', '全局备注', '提交回答']
-  const notes = ['单题说明', '总体说明']
+  const picks = ['1', '暂不回答', '备注 · 第 1 题', '备注 · 第 2 题', '全局备注', '提交回答']
+  const notes = ['单题说明', '仍需核实', '总体说明']
   const qs = validQuestions()
   const result = await runRpcQuestionnaire(
     { select: async () => picks.shift(), input: async () => notes.shift() },
     [qs[0], qs[2]],
   )
   assert.equal(result.details.answers[0].notes, '单题说明')
+  assert.equal(result.details.unansweredNotes?.[1], '仍需核实')
+  assert.match(buildToolResult(result, [qs[0], qs[2]], 'case').content[0].text, /Qcase#2[\s\S]*Unanswered.*\nNote: 仍需核实/)
   assert.equal(result.details.globalNote, '总体说明')
   assert.deepEqual(result.details.unanswered, [1])
   const cancel = await runRpcQuestionnaire(
@@ -580,7 +582,15 @@ test('工具注册为 model-only，并按 mode/no-ui/signal 分流', async () =>
   assert.equal(tool.name, ASK_USER_QUESTION_TOOL_NAME)
   assert.equal(tool.exposure, 'model-only')
   assert.equal(typeof tool.description, 'string')
-  assert.ok(tool.promptGuidelines.some((line: string) => line.includes('ask_user_question')))
+  assert.equal(tool.promptGuidelines, undefined)
+  assert.equal(tool.promptSnippet, undefined)
+  const instructions = tool.description
+  assert.doesNotMatch(JSON.stringify(tool.parameters) + instructions, /[一-龥]/)
+  assert.match(instructions, /1-4/)
+  assert.match(instructions, /2-4/)
+  assert.match(instructions, /global notes/)
+  assert.match(instructions, /no consent/)
+  assert.doesNotMatch(instructions, /plan_submit|plan_read|todo_update|spawn_agent/)
   assert.ok(tool.parameters.properties.questions)
 
   // Respect the host's disabled tools, including after a headless run.
@@ -613,7 +623,7 @@ test('工具注册为 model-only，并按 mode/no-ui/signal 分流', async () =>
   assert.equal(noUi.details.cancelled, true)
   assert.deepEqual(noUi.details.answers, [])
   assert.deepEqual(noUi.details.unanswered, [0, 1])
-  assert.ok(noUi.content[0].text.includes('没有回答'))
+  assert.ok(noUi.content[0].text.includes('No answers'))
 
   // 预先 aborted 的 signal
   const abortController = new AbortController()
@@ -634,7 +644,7 @@ test('工具注册为 model-only，并按 mode/no-ui/signal 分流', async () =>
   assert.equal(aborted.details.cancelled, true)
   assert.deepEqual(aborted.details.answers, [])
   assert.deepEqual(aborted.details.unanswered, [0, 1])
-  assert.ok(aborted.content[0].text.includes('中止'))
+  assert.ok(aborted.content[0].text.includes('Aborted'))
 
   // 非法参数返回 unavailable 而不是伪造回答
   const invalid = await tool.execute('tc-bad', { questions: [] }, undefined, undefined, {
@@ -645,7 +655,7 @@ test('工具注册为 model-only，并按 mode/no-ui/signal 分流', async () =>
   assert.equal(invalid.details.status, 'unavailable')
   assert.equal(invalid.details.cancelled, true)
   assert.deepEqual(invalid.details.answers, [])
-  assert.ok(invalid.content[0].text.includes('输入无效'))
+  assert.ok(invalid.content[0].text.includes('Invalid input'))
 })
 
 test('TUI：多题切换、备注、自定义回答、审阅提交完整流程', async () => {
@@ -746,8 +756,8 @@ test('TUI：多题切换、备注、自定义回答、审阅提交完整流程',
   const text = result.content[0].text
   assert.ok(text.includes('Qtc-tui#1'))
   assert.ok(text.includes('Qtc-tui#2'))
-  assert.ok(text.includes('单题备注：备注'))
-  assert.ok(text.includes('全局备注：全局'))
+  assert.ok(text.includes('Note: 备注'))
+  assert.ok(text.includes('Global note: 全局'))
 })
 
 test('TUI：多选、未回答保留、空提交阻止、取消与 signal 中止', async () => {
@@ -829,4 +839,68 @@ test('TUI：长预览、窄宽度、中英文混排与滚动安全', async () =>
   assert.notEqual(linesAfter.join('\n'), beforeScroll)
   component.handleInput(PAGE_UP)
   assert.equal(component.render(100).join('\n'), beforeScroll)
+})
+
+test('中文简介可选，问卷错误和未答备注分开呈现', async () => {
+  let tool: any
+  let info
+  askUserQuestionExtension({
+    registerTool(def) { tool = def },
+    events: { on(name, handler) {
+      assert.equal(name, 'pi:tool-info:zh')
+      handler({ reply: (data) => { info = data } })
+    } },
+  } as any)
+  assert.match(info.ask_user_question, /用户/)
+  const render = (result) => tool.renderResult(result, {}, plainTheme(), { toolCallId: 'survey' }).render(100).join(' ')
+  const questions = validQuestions()
+  const state = createQuestionnaireState(questions)
+  beginNotes(state)
+  commitNotes(state, '暂缓决定')
+  const result = buildToolResult({ details: buildSubmitDetails(state), reason: 'submitted' }, questions, 'survey')
+  assert.equal(result.details.answers.length, 0)
+  assert.match(render(result), /Qsurvey#1.*未回答.*暂缓决定/)
+  assert.match(result.content[0].text, /Unanswered.*no consent.*\nNote: 暂缓决定/)
+  const bad = await tool.execute('x', { questions: [] }, undefined, undefined, { hasUI: true })
+  assert.match(render(bad), /输入无效/)
+  assert.match(bad.content[0].text, /no_questions/)
+  const failed = await tool.execute('x', { questions }, undefined, undefined, {
+    hasUI: true, mode: 'rpc', ui: { select() { throw Error('私密外部错误') }, input() {} },
+  })
+  assert.doesNotMatch(JSON.stringify(failed), /私密外部错误/)
+  assert.match(render(failed), /界面不可用/)
+  assert.match(render({ content: [{ type: 'text', text: 'Role denied' }] }), /权限/)
+})
+
+test('同一串文本在单选和多选中保留不同类型，RPC 只解析首个分号', async () => {
+  const questions = [
+    { header: '甲', question: '单选？', multiSelect: false, options: [{ label: 'A, B' }, { label: 'C' }] },
+    { header: '乙', question: '多选？', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] },
+    { header: '丙', question: '备注内容？', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] },
+    { header: '丁', question: '补充内容？', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] },
+  ]
+  const inputs = ['1,2', '1;alpha；beta', '2；甲;乙；丙']
+  let review = ''
+  const result = await runRpcQuestionnaire({
+    async select(title, options) {
+      if (title.startsWith('审阅问卷')) {
+        review = title
+        return '提交回答'
+      }
+      return options[0]
+    },
+    async input() { return inputs.shift() },
+  }, questions)
+  const expected = ['A, B', ['A', 'B'], ['A', 'alpha；beta'], ['B', '甲;乙；丙']]
+  assert.deepEqual(result.details.answers.map((item) => item.answer), expected)
+  const output = buildToolResult(result, questions, 'quoted')
+  const answers = output.content[0].text.split('\n').filter((line) => line.startsWith('Answer: '))
+  assert.deepEqual(answers.map((line) => JSON.parse(line.slice(8))), expected)
+  const rendered = registerTool().tool.renderResult(output, {}, plainTheme(), { toolCallId: 'quoted' })
+  for (const text of [review, rendered.render(100).join(' ')]) {
+    assert.match(text, /单选：A, B/)
+    assert.match(text, /多选："A"、"B"/)
+    assert.match(text, /alpha；beta/)
+    assert.match(text, /甲;乙；丙/)
+  }
 })

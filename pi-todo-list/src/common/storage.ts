@@ -25,6 +25,7 @@ export type Patch = {
 export type DetailIndex = { revision: number; hash: string; counts: Record<Section, number>; refs: string[] }
 export type TaskSpec = {
   id: string
+  workId?: string
   title: string
   goal?: string
   dependsOn: string[]
@@ -49,12 +50,12 @@ export const validId = (value: unknown): value is string =>
   !Object.hasOwn(Object.prototype, value)
 export function plain(input: unknown, max = 8000): string {
   if (typeof input !== 'string' || input.length > max)
-    throw new Error('文字过长或格式无效，最多 ' + max + ' 个字符')
+    throw new Error('Expected non-empty text of at most ' + max + ' characters')
   const s = input
     .replace(/\r\n?/g, '\n')
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')
     .trim()
-  if (!s) throw new Error('内容不能为空')
+  if (!s) throw new Error('Text cannot be empty')
   return s
 }
 export function agentHome() {
@@ -64,11 +65,11 @@ export function agentHome() {
 function assertDir(p: string) {
   if (existsSync(p)) {
     const st = lstatSync(p)
-    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('详情目录必须为普通目录')
+    if (st.isSymbolicLink() || !st.isDirectory()) throw new Error('Detail path must be a regular directory')
   }
 }
 export function storeDir(sid: string) {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(sid)) throw new Error('会话标识无效')
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(sid)) throw new Error('Invalid session ID')
   const root = join(agentHome(), 'task-details')
   assertDir(root)
   const dir = join(root, sid)
@@ -76,19 +77,63 @@ export function storeDir(sid: string) {
   return dir
 }
 function fileFor(sid: string, hash: string) {
-  if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('无效的详情文件标识')
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid detail file ID')
   return join(storeDir(sid), hash + '.md')
 }
 export function detailPath(ctx: Ctx, index: DetailIndex) {
   return fileFor(ctx.sessionManager.getSessionId(), index.hash)
 }
 
-function checkedFile(file: string, hash: string) {
-  if (!existsSync(file)) throw new Error('详情文件缺失，请从原会话目录或备份恢复 ' + hash + '.md')
+// The batch is synchronous. A later patch can read an earlier operation's detail
+// without exposing its text on disk before all operations and reviews validate.
+type PendingFile = { dir: string; filename: string; value: string }
+let staged: Map<string, PendingFile> | undefined
+
+export function withStagedDetails<T>(ctx: Ctx, validate: () => T, save: (result: T) => void): T {
+  if (staged) throw new Error('Nested detail batch')
+  const pending = new Map<string, PendingFile>()
+  staged = pending
+  let result: T
+  try {
+    result = validate()
+  } finally {
+    staged = undefined
+  }
+  const created: PendingFile[] = []
+  try {
+    for (const file of pending.values()) {
+      if (publish(file.dir, file.filename, file.value)) created.push(file)
+    }
+    save(result)
+  } catch (error) {
+    // Only remove our new links. Never discard an existing file or a hash that
+    // the host already recorded, including a version on a different branch.
+    if (created.length) {
+      try {
+        const entries = ctx.sessionManager.getEntries()
+        const used = JSON.stringify(entries.filter((entry) => entry.type === 'custom'))
+        for (const { dir, filename, value } of created) {
+          const file = join(dir, filename)
+          if (!used.includes(filename.slice(0, -3)) && checkedFile(file, digest(value)) === value)
+            unlinkSync(file)
+        }
+      } catch {
+        // An inaccessible session cannot prove the file is unused. Preserve it.
+      }
+    }
+    throw error
+  }
+  return result
+}
+
+function checkedFile(file: string, hash: string, allowStaged = true) {
+  const pending = allowStaged && staged?.get(file)
+  if (pending) return pending.value
+  if (!existsSync(file)) throw new Error('Detail file missing. Restore ' + hash + '.md')
   const st = lstatSync(file)
-  if (!st.isFile() || st.isSymbolicLink() || st.size > 256 * 1024) throw new Error('详情文件无效')
+  if (!st.isFile() || st.isSymbolicLink() || st.size > 256 * 1024) throw new Error('Invalid detail file')
   const value = readFileSync(file, 'utf8')
-  if (digest(value) !== hash) throw new Error('详情校验失败，请恢复原版本 ' + hash + '.md')
+  if (digest(value) !== hash) throw new Error('Detail checksum mismatch. Restore ' + hash + '.md')
   return value
 }
 
@@ -97,15 +142,18 @@ export function publish(dir: string, filename: string, value: string) {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const file = join(dir, filename)
   const tmp = join(dir, '.' + randomUUID() + '.tmp')
+  let created = false
   try {
     writeFileSync(tmp, value, { flag: 'wx', mode: 0o600, flush: true })
     try {
       linkSync(tmp, file)
+      created = true
     } catch (err: any) {
       if (err.code !== 'EEXIST') throw err
     }
     if (lstatSync(file).isSymbolicLink() || readFileSync(file, 'utf8') !== value)
-      throw new Error('已有文件与内容不符，已保留原文件')
+      throw new Error('Existing file differs. Original preserved')
+    return created
   } finally {
     if (existsSync(tmp)) unlinkSync(tmp)
   }
@@ -152,12 +200,12 @@ export function restoreCopies(ctx: Ctx) {
     copyDetails(x.value, x.owner, sid)
   }
 }
-export function registerCopyHooks(pi: ExtensionAPI) {
+export function registerCopyHooks(pi: ExtensionAPI, formatError: (message: string) => string) {
   const ensure = (_: unknown, ctx: ExtensionContext) => {
     try {
       restoreCopies(ctx)
     } catch (err: any) {
-      if (ctx.hasUI) ctx.ui.notify('任务详情副本未完整恢复。' + err.message, 'warning')
+      if (ctx.hasUI) ctx.ui.notify('任务详情副本未完整恢复。' + formatError(String(err.message || err)), 'warning')
     }
   }
   pi.on('session_start', ensure)
@@ -168,23 +216,43 @@ const all = (d: Document) => sections.flatMap((k) => d[k])
 function formatItem(i: Item) {
   return '- **' + i.id + '**' + (i.ref ? ' ⟨' + i.ref + '⟩' : '') + ' · ' + i.text.replace(/\n/g, '\n  ')
 }
-function render(d: Document, section?: Section) {
-  if (section && !sections.includes(section)) throw new Error('未知详情分类')
+const headings = { constraints: 'Constraints', suggestions: 'Suggestions', acceptance: 'Acceptance' }
+function render(d: Document, section?: Section, english = false) {
+  if (section && !sections.includes(section)) throw new Error('Unknown detail section')
   return (
-    '# 任务详情\n\n' +
+    (english ? '# Task details\n\n' : '# 任务详情\n\n') +
     (section ? [section] : sections)
-      .map((k) => '## ' + labels[k] + '\n\n' + (d[k].map(formatItem).join('\n') || '（无）'))
+      .map((k) => {
+        const body = d[k].map(formatItem).join('\n') || (english ? '(none)' : '（无）')
+        return '## ' + (english ? headings : labels)[k] + '\n\n' + body
+      })
       .join('\n\n') +
     '\n'
   )
 }
-export function readDocument(ctx: Ctx, index: DetailIndex): Document {
-  const raw = checkedFile(detailPath(ctx, index), index.hash)
+// A raw file may be opened without the task index. Keep the header outside
+// all sections, so section reads and legacy work-reference ranges are unchanged.
+const notice = '<!-- Read-only todo snapshot. Use todo_read for the current version and todo_update for edits. Move items with move_detail to preserve their IDs. -->'
+// The notice is intended only for agents opening the raw Markdown file.
+export function withoutSnapshotNotice(text: string) {
+  const heading = '# Task details\n'
+  const prefix = heading + notice + '\n'
+  return text.startsWith(prefix) ? heading + text.slice(prefix.length) : text
+}
+
+function snapshot(body: string) {
+  const marked = body.replace('# Task details\n', '# Task details\n' + notice + '\n')
+  return Buffer.byteLength(marked) <= 256 * 1024 ? marked : body
+}
+
+export function readDocument(ctx: Ctx, index: DetailIndex, allowStaged = true): Document {
+  const raw = checkedFile(detailPath(ctx, index), index.hash, allowStaged)
+  const english = raw.startsWith('# Task details\n')
   const d = empty()
   let section: Section | undefined
   for (const line of raw.split('\n')) {
     if (line.startsWith('## ')) {
-      section = sections.find((k) => labels[k] === line.slice(3))
+      section = sections.find((k) => (english ? headings : labels)[k] === line.slice(3))
       continue
     }
     if (!section) continue
@@ -192,14 +260,18 @@ export function readDocument(ctx: Ctx, index: DetailIndex): Document {
       d[section].at(-1)!.text += '\n' + line.slice(2)
       continue
     }
-    const match = line.match(/^- \*\*([\w.:#|@-]+)\*\*(?: ⟨([\w.:#|@-]+)⟩)? · (.*)$/)
+    const match = line.match(/^- \*\*([\w.:#|@-]+)\*\*(?: ⟨([\w.:#|@-]+)⟩)? · (.*)$/s)
     if (match) d[section].push({ id: match[1], ...(match[2] ? { ref: match[2] } : {}), text: match[3] })
   }
-  if (render(d) !== raw) throw new Error('详情文件格式无效')
+  const body = render(d, undefined, english)
+  if (body !== raw && !(english && snapshot(body) === raw)) throw new Error('Invalid detail format')
   return d
 }
 export function readDetail(ctx: Ctx, index: DetailIndex, section?: Section): string {
   return render(readDocument(ctx, index), section)
+}
+export function readModelDetail(ctx: Ctx, index: DetailIndex, section?: Section): string {
+  return render(readDocument(ctx, index), section, true)
 }
 export function changedSections(ctx: Ctx, before?: DetailIndex, after?: DetailIndex) {
   if (before?.hash === after?.hash) return []
@@ -214,12 +286,16 @@ export function changedSections(ctx: Ctx, before?: DetailIndex, after?: DetailIn
 }
 function commit(ctx: Ctx, d: Document, old?: DetailIndex): DetailIndex {
   const list = all(d),
-    raw = render(d)
+    body = render(d, undefined, true),
+    raw = snapshot(body)
   if (list.length > 300 || Buffer.byteLength(raw) > 256 * 1024)
-    throw new Error('单任务详情超过 300 项或 256 KiB')
+    throw new Error('Task details exceed 300 items or 256 KiB')
   const hash = digest(raw)
-  if (old?.hash === hash) return old
-  publish(storeDir(ctx.sessionManager.getSessionId()), hash + '.md', raw)
+  if (old && (old.hash === hash || old.hash === digest(body) || old.hash === digest(render(d)))) return old
+  const dir = storeDir(ctx.sessionManager.getSessionId())
+  const filename = hash + '.md'
+  if (staged) staged.set(join(dir, filename), { dir, filename, value: raw })
+  else publish(dir, filename, raw)
   const counts = Object.fromEntries(sections.map((k) => [k, d[k].length])) as Record<Section, number>
   return {
     revision: (old?.revision ?? 0) + 1,
@@ -228,20 +304,20 @@ function commit(ctx: Ctx, d: Document, old?: DetailIndex): DetailIndex {
     refs: [...new Set(list.flatMap((i) => (i.ref ? [i.ref] : [])))],
   }
 }
-function resolveItem(d: Document, k: Section, v: any, refs: Record<string, string>, oldId?: string): Item {
+function resolveItem(used: Set<string>, k: Section, v: any, refs: Record<string, string>, oldId?: string): Item {
   if (typeof v === 'string') v = { text: v }
   if (!v || (v.ref !== undefined) === (v.text !== undefined))
-    throw new Error('详情条目须提供 text 或 ref 之一')
-  const used = new Set(all(d).map((i) => i.id))
+    throw new Error('Supply either text or ref per item')
   let id = oldId ?? v.id
   if (!id) {
     let n = 1
     while (used.has(prefixes[k] + n)) n++
     id = prefixes[k] + n
   }
-  if (!validId(id) || (!oldId && used.has(id))) throw new Error('条目编号无效或重复')
+  if (!validId(id) || (!oldId && used.has(id))) throw new Error('Invalid or duplicate item ID')
+  used.add(id)
   if (v.ref === undefined) return { id, text: plain(v.text, 32000) }
-  if (!validId(v.ref) || !Object.hasOwn(refs, v.ref)) throw new Error('引用不属于当前分支或已失效')
+  if (!validId(v.ref) || !Object.hasOwn(refs, v.ref)) throw new Error('Reference unavailable on this branch')
   return { id, ref: v.ref, text: plain(refs[v.ref], 32000) }
 }
 export function makeDetail(
@@ -256,38 +332,43 @@ export function makeDetail(
     typeof input !== 'object' ||
     Object.keys(input).some((k) => !sections.includes(k as Section))
   )
-    throw new Error('详情分类无效')
+    throw new Error('Invalid detail section')
   const d = empty()
+  const used = new Set<string>()
   for (const k of sections) {
-    if (input[k] !== undefined && !Array.isArray(input[k])) throw new Error('分类内容须为数组')
-    for (const v of input[k] ?? []) d[k].push(resolveItem(d, k, v, refs))
+    if (input[k] !== undefined && !Array.isArray(input[k])) throw new Error('Expected an array of section items')
+    for (const v of input[k] ?? []) d[k].push(resolveItem(used, k, v, refs))
   }
   return commit(ctx, d, old)
 }
 export function patchDetail(
   ctx: Ctx,
-  old: DetailIndex,
+  old: DetailIndex | undefined,
   changes: Patch[],
   refs: Record<string, string> = {},
+  reserved = new Set<string>(),
+  // A staged file with identical content must not mask a missing original.
+  allowStaged = true,
 ): DetailIndex {
-  const d = readDocument(ctx, old)
+  const d = old ? readDocument(ctx, old, allowStaged) : empty()
+  for (const item of all(d)) reserved.add(item.id)
   for (const p of changes) {
     const k = p.section
-    if (!sections.includes(k)) throw new Error('无效的分类')
+    if (!sections.includes(k)) throw new Error('Invalid section')
     if (p.op === 'add') {
-      d[k].push(resolveItem(d, k, p, refs))
+      d[k].push(resolveItem(reserved, k, p, refs))
       continue
     }
     const idx = d[k].findIndex((i) => i.id === p.id)
-    if (idx < 0) throw new Error('找不到当前分类的目标条目')
-    if (p.op === 'replace') d[k][idx] = resolveItem(d, k, p, refs, p.id)
+    if (idx < 0) throw new Error('Item not found in this section: ' + k + '/' + (p.id ?? ''))
+    if (p.op === 'replace') d[k][idx] = resolveItem(reserved, k, p, refs, p.id)
     else if (p.op === 'remove') d[k].splice(idx, 1)
     else if (p.op === 'move' && p.to && sections.includes(p.to)) d[p.to].push(...d[k].splice(idx, 1))
-    else throw new Error('不支持的操作')
+    else throw new Error('Unsupported operation')
   }
   for (const i of all(d)) {
-    if (!i.ref) continue
-    if (!Object.hasOwn(refs, i.ref)) throw new Error('仍有任务使用该决策，请先调整引用')
+    // Legacy imports have self-contained text. Keep their original source labels when editing other items.
+    if (!i.ref || !Object.hasOwn(refs, i.ref)) continue
     i.text = plain(refs[i.ref], 32000)
   }
   return commit(ctx, d, old)

@@ -91,7 +91,7 @@ export function unansweredIndexes(state: QuestionnaireState): number[] {
 }
 
 export function hasAnyInput(state: QuestionnaireState): boolean {
-  return state.globalNote.trim().length > 0 || state.questions.some((_, i) => isAnswered(state, i))
+  return state.globalNote.trim().length > 0 || state.notes.some((note) => note.trim()) || state.questions.some((_, i) => isAnswered(state, i))
 }
 
 export function moveCursor(state: QuestionnaireState, delta: number): void {
@@ -253,10 +253,12 @@ function collectAnswered(state: QuestionnaireState): {
 
 export function buildSubmitDetails(state: QuestionnaireState): QuestionnaireDetails {
   const collected = collectAnswered(state)
+  const notes = collected.unanswered.filter((i) => state.notes[i]?.trim())
   return {
     status: 'answered',
     answers: collected.answers,
     unanswered: collected.unanswered,
+    ...(notes.length ? { unansweredNotes: Object.fromEntries(notes.map((i) => [i, state.notes[i]])) } : {}),
     ...(collected.globalNote ? { globalNote: collected.globalNote } : {}),
     cancelled: false,
   }

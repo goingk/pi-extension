@@ -12,22 +12,7 @@ import { renderAskCall, renderAskResult, runTuiQuestionnaire } from './tui.ts'
 
 export const ASK_USER_QUESTION_TOOL_NAME = 'ask_user_question'
 
-const TOOL_DESCRIPTION = `向用户展示一份结构化问卷并等待其回答。适用于澄清需求、确认方案或让用户在互斥/可多选的选项之间做决定。
-
-参数约定：
-- questions: 1-4 题；每题包含 question（完整问题）、header（简短页签，最多 16 字符）、options（2-4 个选项，每个含 label≤60 字符，可选 description 与 preview）以及可选 multiSelect。
-- 每道题都会自动追加「自定义回答…」行，用户可输入自己的文本；不要自行添加该选项。
-- 单选题的 answer 为字符串；多选题的 answer 为字符串数组（勾选的选项标签与可选自定义文本）。
-- 问卷支持多题页切换、单题备注、全局备注、审阅后提交或取消；未回答的题会明确标记。
-- 返回内容中的稳定编号 Q<toolCallId>#<题号>（第一题 #1）可在后续任务里引用。
-- 在无交互界面或调用被中止时，工具会明确返回 unavailable/cancelled，不会伪造用户回答。`
-
-const PROMPT_GUIDELINES = [
-  '当缺少用户偏好、范围或方案选择会阻碍工作，且答案适合用选项表达时，使用 ask_user_question 向用户提问。',
-  '使用 ask_user_question 时把相关问题合并到一次调用（1-4 题），每题给出 2-4 个清晰选项并简述取舍；用户始终可以自定义回答。',
-  'ask_user_question 的结果会用 Q<toolCallId>#题号 标记每道题并列出未回答项；引用回答时使用这些编号，不要编造未回答内容。',
-  '如果 ask_user_question 返回 unavailable 或 cancelled，不要把结果当作已回答，也不要在用户未回答时自行选择默认选项。',
-]
+const TOOL_DESCRIPTION = 'Ask 1-4 distinct questions with 2-4 choices each. Custom input is automatic. Answers are JSON strings or arrays for multi-select. Keep Q<callId>#1 references and per-question and global notes. Unanswered, cancelled or unavailable gives no consent.'
 
 async function executeQuestionnaire(
   toolCallId: string,
@@ -42,6 +27,7 @@ async function executeQuestionnaire(
       details: buildUnavailableDetails(questions),
       reason: 'invalid',
       message: validation.message,
+      error: validation.error,
     }
     return buildToolResult(outcome, questions, toolCallId)
   }
@@ -99,12 +85,14 @@ async function executeQuestionnaire(
 }
 
 export default function askUserQuestionExtension(pi: ExtensionAPI): void {
+  pi.events?.on?.('pi:tool-info:zh', (event) => {
+    const { reply } = (event ?? {}) as { reply?: unknown }
+    if (typeof reply === 'function') reply({ [ASK_USER_QUESTION_TOOL_NAME]: '向用户提问，收集选项、自定义回答和备注' })
+  })
   pi.registerTool({
     name: ASK_USER_QUESTION_TOOL_NAME,
     label: '询问用户',
     description: TOOL_DESCRIPTION,
-    promptSnippet: '向用户提出 1-4 道带选项的问卷并获取结构化回答',
-    promptGuidelines: PROMPT_GUIDELINES,
     exposure: 'model-only',
     executionMode: 'sequential',
     parameters: QuestionParamsSchema,

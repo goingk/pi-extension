@@ -1,20 +1,18 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
-import { detailPath, makeDetail, restoreCopies, type Approved, type TaskSpec } from '../src/common/storage.ts'
-import {
-  applyChanges,
-  bindTask,
-  ensureTodo,
-  getDelegation,
-  importApproved,
-  readTodo,
-  reportTask,
-} from '../src/core.ts'
-import { panelLines, renderUpdateText, safeText, treeLines } from '../src/render.ts'
+import { detailPath, makeDetail, readDocument, restoreCopies, saveState, storeDir } from '../src/common/storage.ts'
+import { applyChanges, ensureTodo, readTodo, STATE_KEY } from '../src/core.ts'
+import { expandWork, workRef, resolveWork, publishGroup } from '../src/work-refs.ts'
+import { errorZh, renderReadText, panelLines, renderUpdateText, safeText, treeLines } from '../src/render.ts'
+import { Value } from 'typebox/value'
+import { ReviewRequired } from '../src/reviews.ts'
+import { todoCommand } from '../src/menu.ts'
+import { registerTools } from '../src/tools.ts'
+import type { TaskChange } from '../src/types.ts'
 import todoExtension from '../src/index.ts'
 
 const home = mkdtempSync(join(tmpdir(), 'pi-todo-test-'))
@@ -55,46 +53,373 @@ function makeHost() {
   const ctx: any = { sessionManager: sm, hasUI: false, mode: 'print' }
   return { sm, pi, ctx, ...bus }
 }
-
-interface TaskInput {
-  id: string
-  title: string
-  goal?: string
-  dependsOn?: string[]
-  parentId?: string
-  detailText?: string | null
+function linkedPair() {
+  const host = makeHost()
+  const { pi, ctx } = host
+  const group = 'fixture:batch'
+  const a = workRef(group, 'A')
+  const b = workRef(group, 'B')
+  const publish = (revision: number, nested = false) => publishGroup(pi, ctx, group, [
+    { id: 'A', title: '甲' + revision, revision, refs: nested ? [b] : [] },
+    { id: 'B', title: '乙' + revision, revision },
+  ])
+  publish(1)
+  const review = (ref: string) => ({ ref, version: resolveWork(ctx, ref).version, evidence: '已验证' })
+  return { ...host, a, b, publish, review }
 }
 
-function makeApproved(
-  ctx: any,
-  opts: {
-    planId: string
-    approvalId: string
-    revision: number
-    title?: string
-    goal?: string
-    constraints?: string[]
-    tasks: TaskInput[]
-  },
-): Approved {
-  const tasks: TaskSpec[] = opts.tasks.map((t) => {
-    const spec: TaskSpec = { id: t.id, title: t.title, dependsOn: t.dependsOn ?? [] }
-    if (t.goal !== undefined) spec.goal = t.goal
-    if (t.parentId !== undefined) spec.parentId = t.parentId
-    const text = t.detailText === null ? null : (t.detailText ?? t.id + ' 验收细节')
-    if (text !== null) spec.detail = makeDetail(ctx, { acceptance: [text] }, {}, undefined)
-    return spec
-  })
-  return {
-    planId: opts.planId,
-    approvalId: opts.approvalId,
-    revision: opts.revision,
-    title: opts.title ?? '测试计划',
-    goal: opts.goal ?? '测试目标',
-    constraints: opts.constraints ?? ['保持兼容'],
-    tasks,
+test('同批解除再关联保留旧基线，提升为直接来源的新间接引用也要复核', () => {
+  for (const nested of [false, true]) {
+    const { pi, ctx, a, b, publish, review } = linkedPair()
+    const { version, listId } = applyChanges(pi, ctx, { changes: [
+      { op: 'add', id: 'W', title: '联调', refs: nested ? [a] : [a, b] },
+    ] })
+    publish(2, nested)
+    const before = ensureTodo(pi, ctx)
+    const retry = (reviews: ReturnType<typeof review>[], detach: boolean) =>
+      applyChanges(pi, ctx, { version, changes: [
+        ...(detach ? [
+          { op: 'update', id: 'W', refs: [] }, { op: 'archive' }, { op: 'restore', listId },
+        ] : []),
+        { op: 'update', id: 'W', refs: [a, b] },
+        { op: 'complete', id: 'W', evidence: '结果', reviews },
+      ] })
+    for (const detach of [false, true]) {
+      assert.throws(() => retry([review(a)], detach), (err) => {
+        assert.ok(err instanceof ReviewRequired)
+        assert.deepEqual(err.changes.map((item) => item.ref), [a, b])
+        return true
+      })
+      assert.deepEqual(ensureTodo(pi, ctx), before)
+    }
+    assert.equal(retry([review(a), review(b)], true).counts.completed, 1)
   }
-}
+})
+
+test('跨批解除和恢复关联保留已见基线及未复核的传递来源，删除后同名任务独立', () => {
+  for (const nested of [false, true]) {
+    const { pi, ctx, a, b, publish, review } = linkedPair()
+    const run = (...changes: TaskChange[]) =>
+      applyChanges(pi, ctx, { version: ensureTodo(pi, ctx).version, changes })
+    const { listId } = run({ op: 'add', id: 'W', title: '联调', refs: nested ? [a] : [a, b] })
+    publish(2, nested)
+    run({ op: 'update', id: 'W', refs: [] })
+    const detached = readTodo(pi, ctx, { id: 'W', detail: true })
+    assert.equal(detached.item!.refs, undefined)
+    assert.equal(detached.item!.warnings, undefined)
+    assert.doesNotMatch(JSON.stringify(detached), /sourceHistory|fixture:batch/)
+    assert.throws(() => readTodo(pi, ctx, { id: 'W', ref: b }), /Unlinked ref/)
+    run({ op: 'archive' })
+    run({ op: 'restore', listId })
+    publish(3, nested)
+    run({ op: 'update', id: 'W', refs: [a, b] })
+    const complete = { op: 'complete', id: 'W', evidence: '联调通过' }
+    const before = ensureTodo(pi, ctx)
+    for (const fields of [{}, { reviews: [review(a)] }]) {
+      assert.throws(() => run({ ...complete, ...fields }), (err) => {
+        assert.ok(err instanceof ReviewRequired)
+        assert.deepEqual(err.changes.map((row) => [row.ref, row.version]), [
+          [a, review(a).version], [b, review(b).version],
+        ])
+        return true
+      })
+      assert.deepEqual(ensureTodo(pi, ctx), before)
+    }
+    run({ ...complete, reviews: [review(a), review(b)] })
+    run({ op: 'reopen', id: 'W' }, { op: 'update', id: 'W', refs: [] })
+    run({ op: 'update', id: 'W', refs: [a, b] })
+    run({ ...complete, evidence: '无变化再次验证' })
+    publish(4, nested)
+    run({ op: 'remove', id: 'W' }, { op: 'add', id: 'W', title: '新任务', refs: [a, b] }, complete)
+    assert.equal(readTodo(pi, ctx, { id: 'W' }).item!.evidence!.versions![b], review(b).version)
+  }
+})
+
+test('不适用结论在跨批解除关联和修改范围后不能恢复', () => {
+  const { pi, ctx, a, review } = linkedPair()
+  const reason = { ref: a, version: review(a).version, reason: '仅适用于移动端' }
+  const first = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'T', title: '桌面端', refs: [a] },
+    { op: 'complete', id: 'T', evidence: '桌面端通过', reviews: [reason] },
+  ] })
+  const detached = applyChanges(pi, ctx, { version: first.version, changes: [
+    { op: 'reopen', id: 'T' }, { op: 'update', id: 'T', refs: [] },
+  ] })
+  const { version } = applyChanges(pi, ctx, { version: detached.version, changes: [
+    { op: 'update', id: 'T', refs: [a], goal: '包括移动端' },
+  ] })
+  const complete = { op: 'complete', id: 'T', evidence: '移动端通过' }
+  assert.throws(() => applyChanges(pi, ctx, { version, changes: [complete] }), ReviewRequired)
+  applyChanges(pi, ctx, { version, changes: [{ ...complete, reviews: [review(a)] }] })
+  const evidence = readTodo(pi, ctx, { id: 'T', detail: true }).item!.evidence!
+  assert.deepEqual(evidence.reviews, [reason])
+  assert.deepEqual(evidence.supplements![0].versions, { [a]: review(a).version })
+})
+
+test('归档后新增同名任务，完成回执只提示原清单的来源', () => {
+  const { pi, ctx, a, b, publish } = linkedPair()
+  const { version } = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'T', title: '旧任务', refs: [a] },
+    { op: 'complete', id: 'T', evidence: '旧任务初验' },
+  ] })
+  publish(2)
+  const result = applyChanges(pi, ctx, { version, changes: [
+    { op: 'complete', id: 'T', evidence: '补充原测试' },
+    { op: 'archive' },
+    { op: 'add', id: 'T', title: '新任务', refs: [b] },
+  ] })
+  assert.ok(result.applied[0].warning?.includes('Changed ' + a))
+  assert.ok(result.warnings?.some((w) => w.startsWith('Changed ' + a)))
+  assert.ok(!JSON.stringify(result).includes(b))
+  assert.doesNotMatch(JSON.stringify(result), /completion|旧任务|补充原测试/)
+  assert.equal(readTodo(pi, ctx, { id: 'T' }).item!.refs![0].ref, b)
+})
+
+test('验收及补证原样保留内部空格、缩进与换行，过滤控制字符', () => {
+  const { pi, ctx } = makeHost()
+  const first = '结果  通过\r\n  缩进\t字段\u0000\u001b\u007f'
+  const second = '补充  输出\n\n    第三行'
+  const { version } = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'T', title: '校验' },
+    { op: 'complete', id: 'T', evidence: first },
+    { op: 'complete', id: 'T', evidence: second },
+  ] })
+  const evidence = readTodo(pi, ctx, { id: 'T', detail: true }).item!.evidence!
+  assert.equal(evidence.text, '结果  通过\n  缩进\t字段')
+  assert.equal(evidence.supplements![0].text, second)
+  const edited = applyChanges(pi, ctx, { version, changes: [
+    { op: 'reopen', id: 'T' }, { op: 'update', id: 'T', goal: '复验' },
+  ] })
+  assert.throws(() => applyChanges(pi, ctx, { version: edited.version, changes: [
+    { op: 'complete', id: 'T', evidence: '补充 输出 第三行' },
+  ] }), /fresh evidence/)
+})
+
+test('任务或上级范围变化使不适用理由失效，保留历史并要求按新范围复核', () => {
+  for (const id of ['W', 'P']) {
+    const { pi, ctx, a, b, review } = linkedPair()
+    const excluded = { ref: a, version: review(a).version, reason: '仅移动端适用' }
+    const done = applyChanges(pi, ctx, { changes: [
+      { op: 'add', id: 'P', title: '平台' },
+      { op: 'add', id: 'W', parentId: 'P', title: '桌面端', refs: [a, b] },
+      { op: 'complete', id: 'W', evidence: '桌面端通过', reviews: [excluded] },
+    ] })
+    const edit = applyChanges(pi, ctx, { version: done.version, changes: [
+      { op: 'reopen', id: 'W' }, { op: 'update', id, goal: '含移动端' },
+    ] })
+    const complete = { op: 'complete', id: 'W', evidence: '全平台通过' }
+    assert.throws(() => applyChanges(pi, ctx, { version: edit.version, changes: [complete] }), (err) => {
+      assert.ok(err instanceof ReviewRequired)
+      assert.deepEqual(err.changes.map((r) => r.ref), [a])
+      return true
+    })
+    applyChanges(pi, ctx, { version: edit.version, changes: [{ ...complete, reviews: [review(a)] }] })
+    const evidence = readTodo(pi, ctx, { id: 'W', detail: true }).item!.evidence!
+    assert.deepEqual(evidence.reviews, [excluded])
+    assert.equal(evidence.versions![a], undefined)
+    assert.equal(evidence.supplements![0].versions![a], excluded.version)
+  }
+})
+
+test('归档或清空后不能直接或间接引用本批即将撤销的工作项', () => {
+  const { pi, ctx } = makeHost()
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'T', title: '原任务' }] })
+  const ref = readTodo(pi, ctx, { id: 'T' }).item!.ref!
+  publishGroup(pi, ctx, 'fixture:bridge', [{ id: 'B', title: '外部', revision: 1, refs: [ref] }])
+  const before = ensureTodo(pi, ctx)
+  for (const op of ['archive', 'clear']) {
+    for (const link of [ref, workRef('fixture:bridge', 'B')]) {
+      assert.throws(() => applyChanges(pi, ctx, { version, changes: [
+        { op }, { op: 'add', id: 'Y', title: '新任务', refs: [link] },
+        { op: 'complete', id: 'Y', evidence: '无效' },
+      ] }), /Use dependsOn/)
+      assert.deepEqual(ensureTodo(pi, ctx), before)
+      assert.equal(resolveWork(ctx, ref).title, '原任务')
+    }
+  }
+})
+
+test('执行中修订按稳定引用要求分批复验，归档恢复不能绕过，也不影响另一清单的同名任务', () => {
+  const { pi, ctx } = makeHost()
+  const { version, listId } = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'X', title: '原任务' }, { op: 'start', id: 'X' },
+  ] })
+  const edit = { op: 'update', id: 'X', goal: '新范围' }
+  const done = { op: 'complete', id: 'X', evidence: '已验证' }
+  assert.throws(() => applyChanges(pi, ctx, { version, changes: [
+    edit, { op: 'archive' }, { op: 'restore', listId }, done,
+  ] }), /Reverify active edits separately/)
+  assert.equal(readTodo(pi, ctx, { id: 'X' }).item!.goal, undefined)
+  const other = applyChanges(pi, ctx, { version, changes: [
+    edit, { op: 'archive' }, { op: 'add', id: 'X', title: '另一清单' }, done,
+  ] })
+  assert.equal(other.counts.completed, 1)
+  const restored = applyChanges(pi, ctx, { version: other.version, changes: [{ op: 'restore', listId }] })
+  assert.equal(readTodo(pi, ctx, { id: 'X' }).item!.reverify, true)
+  applyChanges(pi, ctx, { version: restored.version, changes: [done] })
+})
+
+test('指定来源补证只记本次明确复核的来源，未复核的旧版本仍提示变化', () => {
+  const { pi, ctx, a, b, review, publish } = linkedPair()
+  const original = { [a]: review(a).version, [b]: review(b).version }
+  applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'W', title: '联调', refs: [a, b] },
+    { op: 'complete', id: 'W', evidence: '首次验证' },
+  ] })
+  publish(2)
+  applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'W', evidence: '仅甲', reviews: [review(a)] }] })
+  const item = readTodo(pi, ctx, { id: 'W', detail: true }).item!
+  assert.deepEqual(item.evidence!.versions, original)
+  assert.deepEqual(item.evidence!.supplements![0].versions, { [a]: review(a).version })
+  assert.ok(item.warnings!.some((w) => w.startsWith('Changed ' + b)))
+  assert.equal(ensureTodo(pi, ctx).active!.tasks[0].baseline![b].version, original[b])
+})
+
+test('空详情不创建索引或文件，非法分类和结构仍拒绝', () => {
+  const { pi, ctx } = makeHost()
+  const dir = storeDir(ctx.sessionManager.getSessionId())
+  const files = () => existsSync(dir) ? readdirSync(dir) : []
+  for (const detail of [null, [], false, { unknown: [] }, { constraints: '' }, { acceptance: [{}] }])
+    assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'add', title: '无效', detail: detail as any }] }))
+  assert.equal(ensureTodo(pi, ctx).version, 0)
+  applyChanges(pi, ctx, { changes: [{}, { acceptance: [] }, {
+    constraints: [], suggestions: [], acceptance: [],
+  }].map((detail) => ({ op: 'add', title: '空详情', detail })) })
+  assert.ok(readTodo(pi, ctx).items!.every((item) => !item.detail))
+  assert.deepEqual(files(), [])
+})
+
+test('绕过工具参数校验也不能指定条目 ID、全量替换或混用字段', () => {
+  const { pi, ctx } = makeHost()
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'custom', title: '任务' }] })
+  const before = ensureTodo(pi, ctx)
+  const attempt = (change: any) => applyChanges(pi, ctx, { version, changes: [change] })
+  const update = { op: 'update', id: 'custom' }
+  const add = { op: 'add', section: 'acceptance', text: '新增' }
+  for (const entry of [{ text: 'x' }, { id: 'A1', text: 'x' }, { ref: 'D1' }])
+    assert.throws(() => attempt({ op: 'add', title: '新', detail: { acceptance: [entry] } }), /strings only/)
+  for (const extra of [{ id: 'A1' }, { id: '' }, { ref: 'D1' }, { to: 'constraints' }])
+    assert.throws(() => attempt({ ...update, detailPatch: [{ ...add, ...extra }] }), /detailPatch.add/)
+  for (const detail of [{}, { constraints: [] }, { acceptance: ['x'] }])
+    assert.throws(() => attempt({ ...update, detail }), /Use detailPatch/)
+  assert.throws(() => attempt({ ...update, detail: {}, detailPatch: [add] }), /Use detailPatch/)
+  assert.throws(() => attempt({ op: 'add', title: '新', detailPatch: [add] }), /requires update/)
+  assert.throws(() => attempt({ ...update, detailPatch: [] }), /non-empty/)
+  assert.throws(() => attempt({ ...update, detailPatch: [
+    { op: 'remove', section: 'constraints', id: 'C1' },
+  ] }), /Item not found in this section/)
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+})
+
+test('首次追加、移动、修改按当前分类保留 ID，同批清空后不复用已删除的 ID', () => {
+  const { pi, ctx } = makeHost()
+  const created = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'X', title: '任务' }, { op: 'add', id: 'Y', title: '独立编号' },
+  ] })
+  const add = { op: 'add', section: 'constraints', text: '新增' } as const
+  const update = (detailPatch: TaskChange['detailPatch'], id = 'X') => ({ op: 'update', id, detailPatch })
+  const { version } = applyChanges(pi, ctx, { version: created.version, changes: [
+    update([add, { op: 'move', section: 'constraints', id: 'C1', to: 'acceptance' }]),
+    update([{ op: 'replace', section: 'acceptance', id: 'C1', text: '已修改' }]),
+  ] })
+  const doc = (i: number) => readDocument(ctx, ensureTodo(pi, ctx).active!.tasks[i].detail!)
+  assert.deepEqual(doc(0).acceptance, [{ id: 'C1', text: '已修改' }])
+  assert.throws(() => applyChanges(pi, ctx, { version, changes: [
+    update([{ op: 'remove', section: 'constraints', id: 'C1' }]),
+  ] }), /Item not found in this section/)
+  applyChanges(pi, ctx, { version, changes: [
+    update([{ op: 'remove', section: 'acceptance', id: 'C1' }]),
+    update([add, { op: 'remove', section: 'constraints', id: 'C2' }]),
+    update([add], 'Y'),
+    update([add]),
+  ] })
+  assert.deepEqual(doc(0).constraints, [{ id: 'C3', text: '新增' }])
+  assert.deepEqual(doc(1).constraints, [{ id: 'C1', text: '新增' }])
+})
+
+test('相同内容的暂存文件不能掩盖已有详情丢失或损坏，整批回滚且不通知', () => {
+  const { pi, ctx, emitted } = makeHost()
+  const detail = { constraints: ['原始'] }
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'X', title: '任务', detail }] })
+  const before = ensureTodo(pi, ctx)
+  const file = detailPath(ctx, before.active!.tasks[0].detail!)
+  const count = emitted.length
+  const attempt = () => applyChanges(pi, ctx, { version, changes: [
+    { op: 'add', title: '相同内容', detail },
+    { op: 'update', id: 'X', detailPatch: [{ op: 'add', section: 'acceptance', text: '新增' }] },
+  ] })
+  rmSync(file)
+  assert.throws(attempt, /Detail file missing/)
+  assert.equal(existsSync(file), false)
+  writeFileSync(file, '损坏')
+  assert.throws(attempt, /Detail checksum mismatch/)
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+  assert.equal(emitted.length, count)
+})
+
+test('追加详情仍遵守 300 项和 256 KiB 上限', () => {
+  const { pi, ctx } = makeHost()
+  const { version } = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'X', title: '任务', detail: { constraints: Array(300).fill('x') } },
+    { op: 'add', id: 'Y', title: '大文本' },
+  ] })
+  const before = ensureTodo(pi, ctx)
+  for (const [id, text, count] of [['X', 'x', 1], ['Y', '界'.repeat(32000), 3]] as const)
+    assert.throws(() => applyChanges(pi, ctx, { version, changes: [
+      { op: 'update', id, detailPatch: Array(count).fill({ op: 'add', section: 'acceptance', text }) },
+    ] }), /300 items or 256 KiB/)
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+})
+
+test('整批校验失败不发布任何详情，成功时先发布文件再写入会话', () => {
+  const { pi, ctx, a, review, publish } = linkedPair()
+  const dir = storeDir(ctx.sessionManager.getSessionId())
+  const { version } = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'W', title: '验收', refs: [a], detail: { constraints: ['原始详情'] } },
+  ] })
+  publish(2)
+  const files = readdirSync(dir)
+  const state = ensureTodo(pi, ctx)
+  const edits: TaskChange[] = [
+    { op: 'add', id: 'X', title: '新增', detail: { acceptance: ['新任务正文'] } },
+    { op: 'update', id: 'W', detailPatch: [{ op: 'replace', section: 'constraints', id: 'C1', text: '新约束' }] },
+    { op: 'update', id: 'W', detailPatch: [{ op: 'add', section: 'acceptance', text: '补充内容' }] },
+  ]
+  const save = pi.appendEntry
+  let writes = 0
+  pi.appendEntry = (key: string, value: any) => {
+    if (key === STATE_KEY) {
+      writes++
+      for (const task of value.value.active.tasks)
+        assert.ok(existsSync(detailPath(ctx, task.detail)))
+    }
+    return save(key, value)
+  }
+  const complete = { op: 'complete', id: 'W', evidence: '本次验证' }
+  for (const [last, pattern] of [[{ op: 'start', id: 'missing' }, /Unknown task/], [complete, /Review required/]] as const) {
+    assert.throws(() => applyChanges(pi, ctx, { version, changes: [...edits, last] }), pattern)
+    assert.deepEqual(readdirSync(dir), files)
+    assert.deepEqual(ensureTodo(pi, ctx), state)
+    assert.equal(writes, 0)
+  }
+  applyChanges(pi, ctx, { version, changes: [...edits, { ...complete, reviews: [review(a)] }] })
+  assert.equal(writes, 1)
+  assert.match(readTodo(pi, ctx, { id: 'W', detail: true }).detailText!, /新约束[\s\S]*补充内容/)
+})
+
+test('详情文件发布冲突时不写入会话或发布工作引用', () => {
+  const { pi, ctx, sm, emitted } = makeHost()
+  const detail = { acceptance: ['仅测试目录中的冲突文件'] }
+  const index = makeDetail(ctx, detail)
+  writeFileSync(detailPath(ctx, index), '冲突内容')
+  const leaf = sm.getLeafId()
+  assert.throws(() => applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'X', title: '不能提交', detail },
+  ] }), /Existing file differs/)
+  assert.equal(sm.getLeafId(), leaf)
+  assert.equal(ensureTodo(pi, ctx).active, undefined)
+  assert.equal(emitted.some((e) => e.channel === 'work:changed'), false)
+})
 
 test('独立任务：批量增改、依赖完成、版本校验与按需读取详情', () => {
   const { pi, ctx } = makeHost()
@@ -132,15 +457,15 @@ test('独立任务：批量增改、依赖完成、版本校验与按需读取�
   assert.match(onlySuggestion.detailText ?? '', /绝密建议-BETA/)
   assert.equal((onlySuggestion.detailText ?? '').includes('绝密验收文本-ALPHA'), false)
 
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'B' }] }), /依赖未完成/)
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'start', id: 'B' }] }), /依赖未完成/)
+  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'B' }] }), /Incomplete dependencies/)
+  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'start', id: 'B' }] }), /Incomplete dependencies/)
   assert.throws(
     () => applyChanges(pi, ctx, { changes: [{ op: 'update', id: 'C', title: '改名' }] }),
-    /版本号/,
+    /Missing version/,
   )
   assert.throws(
     () => applyChanges(pi, ctx, { version: 99, changes: [{ op: 'update', id: 'C', title: '改名' }] }),
-    /版本已变化/,
+    /Stale version/,
   )
   // 批量原子性：任一项失败整批不保存
   assert.throws(
@@ -152,7 +477,7 @@ test('独立任务：批量增改、依赖完成、版本校验与按需读取�
           { op: 'complete', id: 'A' },
         ],
       }),
-    /依赖未完成/,
+    /Incomplete dependencies/,
   )
   assert.equal(ensureTodo(pi, ctx).version, 1)
   assert.equal(readTodo(pi, ctx).counts?.completed, 0)
@@ -188,24 +513,24 @@ test('独立任务：批量增改、依赖完成、版本校验与按需读取�
   v = ensureTodo(pi, ctx).version
   assert.throws(
     () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'X', dependsOn: ['Y'] }] }),
-    /循环/,
+    /cycle/,
   )
   assert.equal(ensureTodo(pi, ctx).version, v)
   applyChanges(pi, ctx, { version: v, changes: [{ op: 'add', id: 'CH', title: '子项', parentId: 'X' }] })
   v = ensureTodo(pi, ctx).version
   assert.throws(
     () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'CH', dependsOn: ['X'] }] }),
-    /上级/,
+    /ancestor/,
   )
   assert.throws(
     () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'X', dependsOn: ['CH'] }] }),
-    /下级/,
+    /descendant/,
   )
   assert.throws(
     () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'X', parentId: 'CH' }] }),
-    /父子层级形成循环/,
+    /Parent cycle/,
   )
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'cancel', id: 'X' }] }), /子任务/)
+  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'cancel', id: 'X' }] }), /subtasks/)
   // 子项完成后父任务仍需单独完成
   applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'CH' }] })
   assert.equal(ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'X')!.status, 'pending')
@@ -213,381 +538,20 @@ test('独立任务：批量增改、依赖完成、版本校验与按需读取�
   assert.equal(ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'X')!.status, 'completed')
   applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'DEP', title: '依赖者', dependsOn: ['Y'] }] })
   v = ensureTodo(pi, ctx).version
-  assert.throws(() => applyChanges(pi, ctx, { version: v, changes: [{ op: 'remove', id: 'X' }] }), /子任务/)
-  assert.throws(() => applyChanges(pi, ctx, { version: v, changes: [{ op: 'remove', id: 'Y' }] }), /依赖/)
-})
-
-test('已批准计划任务：仅跟踪状态、可增补子任务、继承父依赖且完成强制验收证据', () => {
-  const { pi, ctx } = makeHost()
-  const plan = makeApproved(ctx, {
-    planId: 'plan-a',
-    approvalId: 'appr-1',
-    revision: 1,
-    constraints: ['不改公共接口'],
-    tasks: [
-      { id: 'T1', title: '基础模块', detailText: 'T1 绝密验收正文' },
-      { id: 'T2', title: '上层模块', dependsOn: ['T1'], detailText: 'T2 验收' },
-    ],
-  })
-  const { listId } = importApproved(pi, ctx, plan)
-  let list = ensureTodo(pi, ctx).active!
-  assert.equal(list.listId, listId)
-  assert.equal(list.source, 'plan')
-  assert.equal(list.goal, '测试目标')
-  assert.deepEqual(list.constraints, ['不改公共接口'])
-  const v = ensureTodo(pi, ctx).version
-  assert.equal(JSON.stringify(readTodo(pi, ctx)).includes('T1 绝密验收正文'), false)
-  assert.match(readTodo(pi, ctx, { id: 'T1', detail: true }).detailText ?? '', /T1 绝密验收正文/)
-  // 批准字段不可通过待办更新改动
-  assert.throws(
-    () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'T1', title: '偷改' }] }),
-    /已批准/,
-  )
-  assert.throws(
-    () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'T2', dependsOn: [] }] }),
-    /已批准/,
-  )
-  assert.throws(
-    () => applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'T1', goal: '偷改目标' }] }),
-    /已批准/,
-  )
-  assert.throws(
-    () =>
-      applyChanges(pi, ctx, {
-        version: v,
-        changes: [
-          { op: 'update', id: 'T1', detailPatch: [{ op: 'add', section: 'constraints', text: '绕过批准' }] },
-        ],
-      }),
-    /已批准/,
-  )
-  assert.throws(
-    () =>
-      applyChanges(pi, ctx, {
-        version: v,
-        changes: [{ op: 'update', id: 'T1', detail: { acceptance: ['替换'] } }],
-      }),
-    /已批准/,
-  )
-  assert.throws(() => applyChanges(pi, ctx, { version: v, changes: [{ op: 'remove', id: 'T1' }] }), /已批准/)
-  assert.equal(ensureTodo(pi, ctx).version, v)
-  // 完成批准任务必须在变更中提供独立验收证据
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'T1' }] }), /验收证据/)
-  // 允许在批准任务内部增补子任务
-  applyChanges(pi, ctx, {
-    changes: [
-      { op: 'add', id: 'S1', parentId: 'T1', title: '补充验证' },
-      { op: 'add', id: 'S2', parentId: 'T2', title: '补充测试' },
-    ],
-  })
-  list = ensureTodo(pi, ctx).active!
-  assert.equal(list.tasks.find((t) => t.id === 'S1')!.approved, false)
-  // 子任务不能跳过父依赖：S2 继承 T2 的依赖 T1
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'start', id: 'S2' }] }), /依赖未完成/)
-  // 有未完成子任务时不能完成 T1
-  assert.throws(
-    () =>
-      applyChanges(pi, ctx, {
-        version: ensureTodo(pi, ctx).version,
-        changes: [{ op: 'complete', id: 'T1', evidence: '已验收' }],
-      }),
-    /子任务/,
-  )
-  // 完成手动子任务后，父任务仍待单独验收
-  applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'S1' }] })
-  assert.equal(ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'T1')!.status, 'pending')
-  let cur = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, {
-    version: cur,
-    changes: [{ op: 'complete', id: 'T1', evidence: '人工复核：模块测试全部通过' }],
-  })
-  const t1 = ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'T1')!
-  assert.equal(t1.status, 'completed')
-  assert.equal(t1.evidence?.text, '人工复核：模块测试全部通过')
-  assert.equal(t1.evidence?.version, cur)
-  // T1 完成后，S2 继承的父依赖已满足
-  applyChanges(pi, ctx, { changes: [{ op: 'start', id: 'S2' }] })
-  assert.throws(
-    () =>
-      applyChanges(pi, ctx, {
-        version: ensureTodo(pi, ctx).version,
-        changes: [{ op: 'complete', id: 'T2', evidence: '过早' }],
-      }),
-    /子任务/,
-  )
-  applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'S2' }] })
-  assert.equal(ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'T2')!.status, 'pending')
-  cur = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, { version: cur, changes: [{ op: 'complete', id: 'T2', evidence: '上层复验通过' }] })
-  assert.equal(ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'T2')!.status, 'completed')
-  // 仍有已完成依赖方时不能重新打开
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'reopen', id: 'T1' }] }), /依赖它的任务/)
-})
-
-test('计划导入幂等、清单切换自动保留历史并可恢复', () => {
-  const { pi, ctx, emitted } = makeHost()
-  const planA = makeApproved(ctx, {
-    planId: 'plan-a',
-    approvalId: 'a-1',
-    revision: 1,
-    title: '计划 A',
-    tasks: [
-      { id: 'A1', title: 'A1' },
-      { id: 'A2', title: 'A2' },
-    ],
-  })
-  const first = importApproved(pi, ctx, planA)
-  assert.equal(ensureTodo(pi, ctx).version, 1)
-  const second = importApproved(pi, ctx, planA)
-  assert.equal(second.listId, first.listId)
-  assert.equal(ensureTodo(pi, ctx).version, 1)
-  assert.equal(ensureTodo(pi, ctx).active!.tasks.length, 2)
-  assert.equal(emitted.filter((e) => e.channel === 'pw:todo:changed').length, 0)
-  const planB = makeApproved(ctx, {
-    planId: 'plan-b',
-    approvalId: 'b-1',
-    revision: 1,
-    title: '计划 B',
-    tasks: [{ id: 'B1', title: 'B1' }],
-  })
-  const b = importApproved(pi, ctx, planB)
-  assert.notEqual(b.listId, first.listId)
-  let st = ensureTodo(pi, ctx)
-  assert.equal(st.active!.listId, b.listId)
-  assert.equal(st.history.length, 1)
-  assert.equal(st.history[0].listId, first.listId)
-  const v = st.version
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'restore', listId: first.listId }] }), /版本号/)
-  applyChanges(pi, ctx, { version: v, changes: [{ op: 'restore', listId: first.listId }] })
-  st = ensureTodo(pi, ctx)
-  assert.equal(st.active!.listId, first.listId)
-  assert.equal(st.active!.tasks.length, 2)
-  assert.equal(st.history.length, 1)
-  assert.equal(st.history[0].listId, b.listId)
-  // 重放旧审批不改变当前活动清单
-  const vAfter = st.version
-  assert.equal(importApproved(pi, ctx, planA).listId, first.listId)
-  assert.equal(ensureTodo(pi, ctx).version, vAfter)
-  assert.equal(importApproved(pi, ctx, planB).listId, b.listId)
-  assert.equal(ensureTodo(pi, ctx).active!.listId, first.listId)
-  // 归档 → 无活动清单，面板行清空
-  let v2 = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, { version: v2, changes: [{ op: 'archive' }] })
-  st = ensureTodo(pi, ctx)
-  assert.equal(st.active, undefined)
-  assert.equal(st.history.length, 2)
-  assert.deepEqual(panelLines(st), [])
-  // 恢复后再清空：原清单进入历史可恢复
-  v2 = st.version
-  applyChanges(pi, ctx, { version: v2, changes: [{ op: 'restore', listId: first.listId }] })
-  v2 = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, { version: v2, changes: [{ op: 'clear' }] })
-  st = ensureTodo(pi, ctx)
-  assert.equal(st.active, undefined)
-  assert.equal(
-    st.history.some((l) => l.listId === first.listId),
-    true,
-  )
-})
-
-test('计划修订：稳定 ID 协调、待复验、运行中通知、移除取消与防重复导入', () => {
-  const { pi, ctx } = makeHost()
-  const v1 = makeApproved(ctx, {
-    planId: 'plan-r',
-    approvalId: 'r-1',
-    revision: 1,
-    title: '修订计划',
-    goal: '原目标',
-    constraints: ['原约束'],
-    tasks: [
-      { id: 'A', title: '保持不变', detailText: 'A 验收' },
-      { id: 'B', title: '运行中任务', detailText: 'B 旧验收' },
-      { id: 'C', title: '将变更的完成任务', detailText: 'C 旧验收' },
-      { id: 'D', title: '将被移除', detailText: 'D 验收' },
-    ],
-  })
-  const { listId } = importApproved(pi, ctx, v1)
-  applyChanges(pi, ctx, {
-    changes: [
-      { op: 'add', id: 'M', title: 'B 的子任务', parentId: 'B' },
-      { op: 'add', id: 'S', title: 'A 的保留子任务', parentId: 'A' },
-    ],
-  })
-  applyChanges(pi, ctx, {
-    changes: [
-      { op: 'complete', id: 'M' },
-      { op: 'complete', id: 'S' },
-    ],
-  })
-  let v = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, { version: v, changes: [{ op: 'complete', id: 'A', evidence: 'A-证据-1' }] })
-  v = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, { version: v, changes: [{ op: 'complete', id: 'C', evidence: 'C-证据-旧' }] })
-  assert.equal(bindTask(pi, ctx, 'B', 'agent-B').status, 'in_progress')
-  assert.equal(bindTask(pi, ctx, 'D', 'agent-D').status, 'in_progress')
-  const vBefore = ensureTodo(pi, ctx).version
-  const v2 = makeApproved(ctx, {
-    planId: 'plan-r',
-    approvalId: 'r-2',
-    revision: 2,
-    title: '修订计划 v2',
-    goal: '原目标',
-    constraints: ['原约束'],
-    tasks: [
-      { id: 'A', title: '保持不变', detailText: 'A 验收' },
-      { id: 'B', title: '运行中任务（已修订）', detailText: 'B 新验收' },
-      { id: 'C', title: '将变更的完成任务', goal: '新子目标', detailText: 'C 旧验收' },
-      { id: 'E', title: '新增任务', detailText: 'E 验收' },
-    ],
-  })
-  const changeEvents: any[] = []
-  pi.events.on('pw:todo:changed', (ev: any) => changeEvents.push(ev))
-  const r2 = importApproved(pi, ctx, v2)
-  assert.equal(r2.listId, listId)
-  let st = ensureTodo(pi, ctx)
-  assert.equal(st.active!.listId, listId)
-  assert.equal(st.active!.planRevision, 2)
-  assert.equal(st.active!.goal, '原目标')
-  assert.deepEqual(st.active!.constraints, ['原约束'])
-  assert.equal(st.version, vBefore + 1)
-  const tasks = new Map(st.active!.tasks.map((t) => [t.id, t]))
-  assert.equal(tasks.has('D'), false)
-  // 不变任务保持完成与旧证据
-  assert.equal(tasks.get('A')!.status, 'completed')
-  assert.equal(tasks.get('A')!.evidence?.text, 'A-证据-1')
-  // 运行中且变更：保持执行与绑定并通知
-  const b = tasks.get('B')!
-  assert.equal(b.status, 'in_progress')
-  assert.equal(b.agentId, 'agent-B')
-  assert.equal(b.title, '运行中任务（已修订）')
-  assert.equal(b.reverify, true)
-  // 已完成且变更：改待复验，旧证据保留但不足以直接完成
-  const c = tasks.get('C')!
-  assert.equal(c.status, 'pending')
-  assert.equal(c.reverify, true)
-  assert.equal(c.agentId, undefined)
-  assert.equal(c.evidence?.text, 'C-证据-旧')
-  assert.equal(c.goal, '新子目标')
-  // 子任务继承上级变更
-  const m = tasks.get('M')!
-  assert.equal(m.status, 'pending')
-  assert.equal(m.reverify, true)
-  assert.equal(m.approved, false)
-  // 未受影响上级下的手动子任务保持完成
-  assert.equal(tasks.get('S')!.status, 'completed')
-  assert.notEqual(tasks.get('S')!.reverify, true)
-  // 新增计划任务
-  assert.equal(tasks.get('E')!.status, 'pending')
-  assert.equal(tasks.get('E')!.approved, true)
-  // 逐个通知：B 更新、D 移除取消
-  assert.equal(changeEvents.length, 2)
-  const evB = changeEvents.find((e) => e.task.id === 'B')
-  const evD = changeEvents.find((e) => e.task.id === 'D')
-  assert.equal(evB?.task.status, 'in_progress')
-  assert.equal(evB?.task.agentId, 'agent-B')
-  assert.equal(evB?.ctx, ctx)
-  assert.equal(evD?.task.status, 'cancelled')
-  assert.equal(evD?.ctx, ctx)
-  // 修订后完成须携当前版本号与新证据
-  assert.throws(
-    () => applyChanges(pi, ctx, { version: st.version, changes: [{ op: 'complete', id: 'C' }] }),
-    /验收证据/,
-  )
-  assert.throws(
-    () => applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'C', evidence: 'C-证据-新' }] }),
-    /版本号/,
-  )
-  assert.throws(
-    () =>
-      applyChanges(pi, ctx, {
-        version: vBefore,
-        changes: [{ op: 'complete', id: 'C', evidence: 'C-证据-新' }],
-      }),
-    /版本已变化/,
-  )
-  const beforeComplete = st.version
-  applyChanges(pi, ctx, {
-    version: beforeComplete,
-    changes: [{ op: 'complete', id: 'C', evidence: 'C-证据-新' }],
-  })
-  const c2 = ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'C')!
-  assert.equal(c2.status, 'completed')
-  assert.equal(c2.reverify, false)
-  assert.equal(c2.evidence?.text, 'C-证据-新')
-  assert.equal(c2.evidence?.version, beforeComplete)
-  // 过期修订与冲突审批编号被拒绝，重放同 approvalId 幂等
-  assert.throws(
-    () => importApproved(pi, ctx, { ...v2, approvalId: 'r-stale-2', revision: 2 }),
-    /修订版本过旧/,
-  )
-  assert.throws(
-    () => importApproved(pi, ctx, { ...v2, approvalId: 'r-stale-1', revision: 1 }),
-    /修订版本过旧/,
-  )
-  const vAfter = ensureTodo(pi, ctx).version
-  assert.equal(importApproved(pi, ctx, v2).listId, listId)
-  assert.equal(ensureTodo(pi, ctx).version, vAfter)
-  assert.equal(changeEvents.length, 2)
-  assert.throws(() => importApproved(pi, ctx, { ...v2, planId: 'other-plan' }), /审批编号/)
-  assert.equal(importApproved(pi, ctx, v1).listId, listId)
-  assert.equal(ensureTodo(pi, ctx).active!.planRevision, 2)
-  // 归档该计划清单后再修订：自动切回并保留任务状态
-  applyChanges(pi, ctx, { version: ensureTodo(pi, ctx).version, changes: [{ op: 'archive' }] })
-  const v3 = makeApproved(ctx, {
-    planId: 'plan-r',
-    approvalId: 'r-3',
-    revision: 3,
-    title: '修订计划 v3',
-    goal: '新目标 3',
-    constraints: ['新约束'],
-    tasks: [
-      { id: 'A', title: '保持不变', detailText: 'A 验收' },
-      { id: 'B', title: '运行中任务（已修订）', detailText: 'B 新验收' },
-      { id: 'C', title: '将变更的完成任务', goal: '新子目标', detailText: 'C 旧验收' },
-      { id: 'E', title: '新增任务', detailText: 'E 验收' },
-    ],
-  })
-  assert.equal(importApproved(pi, ctx, v3).listId, listId)
-  const st3 = ensureTodo(pi, ctx)
-  assert.equal(st3.active!.listId, listId)
-  assert.equal(st3.active!.planRevision, 3)
-  assert.equal(st3.active!.goal, '新目标 3')
-  assert.deepEqual(st3.active!.constraints, ['新约束'])
-  assert.equal(st3.history.length, 0)
-  const t3 = new Map(st3.active!.tasks.map((t) => [t.id, t]))
-  // 全局目标与约束变化会让旧完成结果全部进入待复验
-  assert.equal(t3.get('A')!.status, 'pending')
-  assert.equal(t3.get('A')!.reverify, true)
-  assert.equal(t3.get('C')!.status, 'pending')
-  assert.equal(t3.get('C')!.reverify, true)
-  assert.equal(t3.get('S')!.status, 'pending')
-  assert.equal(t3.get('S')!.reverify, true)
-  assert.equal(t3.get('B')!.status, 'in_progress')
-  assert.equal(t3.get('B')!.agentId, 'agent-B')
-  assert.equal(t3.get('E')!.status, 'pending')
-  const lastB = changeEvents.filter((e) => e.task.id === 'B').at(-1)
-  assert.equal(lastB?.task.status, 'in_progress')
+  assert.throws(() => applyChanges(pi, ctx, { version: v, changes: [{ op: 'remove', id: 'X' }] }), /subtasks/)
+  assert.throws(() => applyChanges(pi, ctx, { version: v, changes: [{ op: 'remove', id: 'Y' }] }), /Dependent tasks/)
 })
 
 test('复制分叉：解除执行者绑定并待接手，已完成保留证据与详情副本', () => {
   const { pi, ctx, sm } = makeHost()
-  const plan = makeApproved(ctx, {
-    planId: 'plan-f',
-    approvalId: 'f-1',
-    revision: 1,
-    tasks: [
-      { id: 'F1', title: '先做', detailText: 'F1 详情正文' },
-      { id: 'F2', title: '执行中', dependsOn: ['F1'] },
-      { id: 'F3', title: '已报告', dependsOn: ['F1'] },
+  const { listId } = applyChanges(pi, ctx, {
+    changes: [
+      { op: 'add', id: 'F1', title: '先做', detail: { constraints: ['F1 详情正文'] } },
+      { op: 'add', id: 'F2', title: '执行中', dependsOn: ['F1'] },
+      { op: 'complete', id: 'F1', evidence: 'F1 已完成证据' },
+      { op: 'start', id: 'F2' },
     ],
   })
-  const { listId } = importApproved(pi, ctx, plan)
-  bindTask(pi, ctx, 'F1', 'agent-1')
-  const v = ensureTodo(pi, ctx).version
-  applyChanges(pi, ctx, { version: v, changes: [{ op: 'complete', id: 'F1', evidence: 'F1 已完成证据' }] })
-  bindTask(pi, ctx, 'F2', 'agent-2')
-  bindTask(pi, ctx, 'F3', 'agent-3')
-  assert.equal(reportTask(pi, ctx, 'F3', 'agent-3', true, '实现完毕，等待验收'), true)
   const forkSm = SessionManager.forkFrom(sm.getSessionFile(), home, home)
   assert.notEqual(forkSm.getSessionId(), sm.getSessionId())
   restoreCopies({ sessionManager: forkSm })
@@ -601,99 +565,26 @@ test('复制分叉：解除执行者绑定并待接手，已完成保留证据�
   assert.equal(st.ownerSessionId, forkSm.getSessionId())
   const t1 = st.active!.tasks.find((t) => t.id === 'F1')!
   const t2 = st.active!.tasks.find((t) => t.id === 'F2')!
-  const t3 = st.active!.tasks.find((t) => t.id === 'F3')!
   assert.equal(t1.status, 'completed')
   assert.equal(t1.agentId, undefined) // 完成时已解除绑定
   assert.equal(t1.evidence?.text, 'F1 已完成证据')
   assert.equal(t2.status, 'pending')
   assert.equal(t2.takeover, true)
   assert.equal(t2.agentId, undefined)
-  assert.equal(t3.status, 'pending')
-  assert.equal(t3.agentId, undefined)
-  assert.equal(t3.takeover, false)
-  assert.equal(t3.report?.summary, '实现完毕，等待验收')
-  // 分叉清单重新编号，审批/计划索引同步指向新编号
   const forkListId = st.active!.listId
   assert.notEqual(forkListId, listId)
+  const inherited = workRef('todo:' + listId, 'F1', t1.workId)
+  assert.throws(() => resolveWork(forkCtx, inherited))
+  assert.equal(resolveWork(ctx, inherited).id, 'F1')
+  assert.equal(resolveWork(forkCtx, workRef('todo:' + forkListId, 'F1', t1.workId)).id, 'F1')
   assert.equal(st.active!.sourceListId, listId)
-  assert.equal(st.imports['f-1'].listId, forkListId)
-  assert.equal(st.plans['plan-f'].listId, forkListId)
   assert.match(readTodo(forkPi, forkCtx, { id: 'F1', detail: true }).detailText ?? '', /F1 详情正文/)
-  // 分叉中重新导入同一审批幂等，不重复建清单也不再次改号
   const before = st.version
-  assert.equal(importApproved(forkPi, forkCtx, plan).listId, forkListId)
   assert.equal(ensureTodo(forkPi, forkCtx).version, before)
   assert.equal(ensureTodo(forkPi, forkCtx).active!.listId, forkListId)
-  // 待接手任务可由新执行者接手
-  const bound = bindTask(forkPi, forkCtx, 'F2', 'agent-new')
-  assert.equal(bound.status, 'in_progress')
-  assert.equal(bound.agentId, 'agent-new')
-  assert.equal(bound.takeover, false)
 })
 
-test('委派桥接：get 就绪与 blockedReason、bind 状态校验、report 不自动完成', () => {
-  const { pi, ctx } = makeHost()
-  applyChanges(pi, ctx, {
-    changes: [
-      { op: 'add', id: 'R', title: '根任务', detail: { acceptance: ['根验收'] } },
-      { op: 'add', id: 'P', title: '父任务', dependsOn: ['R'] },
-      { op: 'add', id: 'C', title: '子任务', parentId: 'P' },
-      { op: 'add', id: 'U', title: '带详情任务', detail: { acceptance: ['U 验收'] } },
-    ],
-  })
-  const listId = ensureTodo(pi, ctx).active!.listId
-  const blockedC = getDelegation(pi, ctx, 'C')!
-  assert.equal(blockedC.listId, listId)
-  assert.deepEqual(
-    blockedC.parents.map((p) => p.id),
-    ['P'],
-  )
-  assert.match(blockedC.blockedReason ?? '', /依赖未完成/)
-  assert.throws(() => bindTask(pi, ctx, 'C', 'agent-c'), /暂不可分派/)
-  assert.equal(getDelegation(pi, ctx, 'R')!.blockedReason, undefined)
-  const bound = bindTask(pi, ctx, 'R', 'agent-r')
-  assert.equal(bound.status, 'in_progress')
-  assert.equal(bound.agentId, 'agent-r')
-  const vBound = ensureTodo(pi, ctx).version
-  bindTask(pi, ctx, 'R', 'agent-r')
-  assert.equal(ensureTodo(pi, ctx).version, vBound)
-  assert.match(getDelegation(pi, ctx, 'R')!.blockedReason ?? '', /正在执行/)
-  assert.throws(() => bindTask(pi, ctx, 'R', 'agent-other'), /其他执行者|已开始执行/)
-  assert.equal(reportTask(pi, ctx, 'R', 'agent-other', true, '冒名报告'), false)
-  assert.equal(reportTask(pi, ctx, 'R', 'agent-r', true, '已完成 R，请验收'), true)
-  let rTask = ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'R')!
-  // 报告绝不自动完成：回到未验收待办并解除执行者绑定
-  assert.equal(rTask.status, 'pending')
-  assert.equal(rTask.agentId, undefined)
-  assert.equal(rTask.takeover, false)
-  assert.equal(rTask.report?.ok, true)
-  assert.equal(rTask.report?.summary, '已完成 R，请验收')
-  assert.equal(getDelegation(pi, ctx, 'R')!.blockedReason, undefined)
-  const bound2 = bindTask(pi, ctx, 'R', 'agent-r2')
-  assert.equal(bound2.status, 'in_progress')
-  assert.equal(bound2.agentId, 'agent-r2')
-  const unbound = bindTask(pi, ctx, 'R', '')
-  assert.equal(unbound.status, 'pending')
-  assert.equal(unbound.agentId, undefined)
-  assert.equal(unbound.takeover, true)
-  const bound3 = bindTask(pi, ctx, 'R', 'agent-r3')
-  assert.equal(bound3.status, 'in_progress')
-  assert.equal(bound3.agentId, 'agent-r3')
-  assert.equal(bound3.takeover, false)
-  applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'R' }] })
-  assert.equal(getDelegation(pi, ctx, 'C')!.blockedReason, undefined)
-  assert.equal(bindTask(pi, ctx, 'C', 'agent-c').status, 'in_progress')
-  // 详情失效时 get 返回 blockedReason，bind 拒绝
-  const u = ensureTodo(pi, ctx).active!.tasks.find((t) => t.id === 'U')!
-  rmSync(detailPath(ctx, u.detail!))
-  assert.match(getDelegation(pi, ctx, 'U')!.blockedReason ?? '', /详情/)
-  assert.throws(() => bindTask(pi, ctx, 'U', 'agent-u'), /暂不可分派|详情/)
-  assert.throws(() => bindTask(pi, ctx, 'R', 'agent-x'), /状态不可分派|已完成/)
-  assert.throws(() => bindTask(pi, ctx, 'R', ''), /不能解除/)
-  assert.equal(getDelegation(pi, ctx, 'NOPE'), undefined)
-})
-
-test('插件装配：工具/命令注册、pw:todo:probe 握手、规划锁定与只读读取', async () => {
+test('插件装配：仅注册两个独立工具', async () => {
   const h = makeHost()
   const bus = makeEvents()
   const tools: any[] = []
@@ -714,83 +605,26 @@ test('插件装配：工具/命令注册、pw:todo:probe 握手、规划锁定�
   todoExtension(pi)
   assert.ok(tools.find((t) => t.name === 'todo_read'))
   assert.ok(tools.find((t) => t.name === 'todo_update'))
-  assert.ok(tools.find((t) => t.name === 'todo_delegate'))
-  assert.ok(commands.find((c) => c.name === 'todo'))
+  const todoCommand = commands.find((c) => c.name === 'todo')
+  assert.ok(todoCommand)
   const ctx: any = { sessionManager: h.sm, hasUI: false, mode: 'print' }
-  let receiver: any
-  pi.events.emit('pw:todo:probe', {
-    accept: (r: any) => {
-      receiver = r
-    },
-  })
-  assert.equal(receiver?.version, 1)
-  assert.equal(typeof receiver?.importPlan, 'function')
-  const plan = makeApproved(ctx, {
-    planId: 'plan-i',
-    approvalId: 'i-1',
-    revision: 1,
-    tasks: [{ id: 'I1', title: '集成任务', detailText: 'I1 正文' }],
-  })
-  const receipt = receiver.importPlan(ctx, plan)
-  assert.equal(typeof receipt.listId, 'string')
-  assert.equal(ensureTodo(pi, ctx).active!.listId, receipt.listId)
-  // 会话恢复钩子不抛异常
-  for (const fn of handlers.get('session_start') ?? []) fn({ type: 'session_start', reason: 'startup' }, ctx)
-  // todo_read 工具：默认仅索引，detail:true 才读正文
-  const readTool = tools.find((t) => t.name === 'todo_read')
-  const readDefault = await readTool.execute('c1', {}, undefined, undefined, ctx)
-  assert.equal(JSON.stringify(readDefault).includes('I1 正文'), false)
-  assert.match(readDefault.content[0].text, /集成任务/)
-  const readDetail = await readTool.execute('c2', { id: 'I1', detail: true }, undefined, undefined, ctx)
-  assert.match(readDetail.content[0].text, /I1 正文/)
-  // todo_update 工具：增补、锁定字段拒绝、旧版本拒绝
-  const updateTool = tools.find((t) => t.name === 'todo_update')
-  const up1 = await updateTool.execute(
-    'c3',
-    { changes: [{ op: 'add', id: 'I2', title: '子任务', parentId: 'I1' }] },
-    undefined,
-    undefined,
-    ctx,
-  )
-  assert.match(up1.content[0].text, /add I2/)
-  const st1 = ensureTodo(pi, ctx)
-  await assert.rejects(
-    () =>
-      updateTool.execute(
-        'c4',
-        { version: st1.version, changes: [{ op: 'update', id: 'I1', title: '绕过' }] },
-        undefined,
-        undefined,
-        ctx,
-      ),
-    /已批准/,
-  )
-  await assert.rejects(
-    () =>
-      updateTool.execute(
-        'c5',
-        { version: st1.version - 1, changes: [{ op: 'update', id: 'I1', title: '旧版本' }] },
-        undefined,
-        undefined,
-        ctx,
-      ),
-    /版本已变化/,
-  )
-  await updateTool.execute('c6', { changes: [{ op: 'complete', id: 'I2' }] }, undefined, undefined, ctx)
-  const st2 = ensureTodo(pi, ctx)
-  assert.ok(st2.version > st1.version)
-  // 规划锁定探针：读取可用，写入被拒绝
-  const off = pi.events.on('pw:plan:lock', (data: any) => data.block())
-  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'add', title: '规划中不应写入' }] }), /规划/)
-  assert.throws(() => bindTask(pi, ctx, 'I1', 'agent-x'), /规划/)
-  assert.equal(readTodo(pi, ctx).version, st2.version)
-  off()
-  assert.equal(
-    applyChanges(pi, ctx, { changes: [{ op: 'add', title: '退出规划后可写入', parentId: 'I1' }] }).ok,
-    true,
-  )
+  assert.equal(tools.length, 2)
+  for (const tool of tools) {
+    assert.equal('promptGuidelines' in tool || 'promptSnippet' in tool, false)
+    assert.doesNotMatch(JSON.stringify([tool.description, tool.parameters]), /[一-龥]/)
+  }
+  assert.equal(todoCommand.getArgumentCompletions('imp'), null)
+  for (const start of handlers.get('session_start') ?? []) await start({}, ctx)
+  await todoCommand.handler('add 命令独立写入', ctx)
+  const read = await tools[0].execute('read', {}, undefined, undefined, ctx)
+  assert.match(read.content[0].text, /命令独立写入/)
+  const model = JSON.parse(read.content[0].text)
+  assert.equal(model.title, undefined)
+  assert.equal(model.goal, undefined)
+  assert.match(renderReadText(read.details), /独立任务清单/)
+  assert.equal(resolveWork(ctx, read.details.items[0].ref).globalGoal, 'Independent tasks')
+  assert.equal(resolveWork(ctx, read.details.items[0].ref).offline, false)
 })
-
 test('中文 TUI 渲染：进度、层级、折叠与控制序列清理', () => {
   const { pi, ctx } = makeHost()
   applyChanges(pi, ctx, {
@@ -801,8 +635,6 @@ test('中文 TUI 渲染：进度、层级、折叠与控制序列清理', () => 
       { op: 'add', id: 'TA', title: '待接手任务' },
     ],
   })
-  bindTask(pi, ctx, 'TA', 'agent-a')
-  bindTask(pi, ctx, 'TA', '')
   applyChanges(pi, ctx, {
     changes: [
       { op: 'complete', id: 'K1' },
@@ -835,4 +667,674 @@ test('中文 TUI 渲染：进度、层级、折叠与控制序列清理', () => 
   const updatedText = renderUpdateText(r)
   assert.equal(updatedText.includes('秘密详情'), false)
   assert.equal(updatedText.includes('秘密标题'), false)
+})
+
+test('已导入清单可恢复、独立编辑和复验，旧证据与历史来源保留', () => {
+  const { pi, ctx } = makeHost()
+  const { listId } = applyChanges(pi, ctx, {
+    changes: [
+      { op: 'add', id: 'T', title: '历史任务', detail: { constraints: ['保留'] } },
+      { op: 'complete', id: 'T', evidence: '原结果' },
+    ],
+  })
+  const old = ensureTodo(pi, ctx)
+  Object.assign(old.active!, { source: 'plan', planId: 'old', approvalId: 'old-1' })
+  old.active!.tasks[0].detail = makeDetail(ctx, { constraints: [{ ref: 'D1' }] }, { D1: '保留' })
+  const original = { text: '原结果', version: 0, at: 123 }
+  Object.assign(old.active!.tasks[0], { approved: true, origin: 'plan', evidence: original })
+  old.imports['old-1'] = { planId: 'old', approvalId: 'old-1', revision: 1, listId: listId!, importedAt: 1 }
+  saveState(pi, ctx, STATE_KEY, old)
+  const archive = applyChanges(pi, ctx, { version: old.version, changes: [{ op: 'archive' }] })
+  assert.throws(() => resolveWork(ctx, workRef('todo:' + listId, 'T', old.active!.tasks[0].workId)))
+  const restored = applyChanges(pi, ctx, { version: archive.version, changes: [{ op: 'restore', listId }] })
+  const edited = applyChanges(pi, ctx, {
+    version: restored.version,
+    changes: [
+      { op: 'reopen', id: 'T' },
+      {
+        op: 'update',
+        id: 'T',
+        title: '新标题',
+        goal: '独立目标',
+        detailPatch: [{ op: 'add', section: 'acceptance', text: '新增验收' }],
+      },
+      { op: 'add', id: 'N', title: '新增顶层' },
+    ],
+  })
+  const current = readTodo(pi, ctx, { id: 'T', detail: true })
+  assert.equal(current.item?.title, '新标题')
+  assert.match(current.detailText!, /保留/)
+  assert.match(current.detailText!, /新增验收/)
+  assert.equal(current.item?.reverify, true)
+  const complete = { op: 'complete', id: 'T', evidence: '本次结果' }
+  assert.throws(() => applyChanges(pi, ctx, { changes: [complete] }), /version/)
+  assert.throws(
+    () => applyChanges(pi, ctx, { version: edited.version, changes: [{ ...complete, evidence: '原结果' }] }),
+    /fresh evidence/,
+  )
+  applyChanges(pi, ctx, { version: edited.version, changes: [complete] })
+  const state = ensureTodo(pi, ctx)
+  assert.deepEqual(state.imports, old.imports)
+  const { supplements, ...first } = state.active!.tasks[0].evidence!
+  assert.deepEqual(first, original)
+  assert.equal(supplements?.[0].text, '本次结果')
+})
+
+test('多来源、分类读取、验收版本、活跃参与者及迟到报告均独立于状态', () => {
+  const { pi, ctx, events } = makeHost()
+  const group = 'external:x'
+  const a = workRef(group, 'A'),
+    b = workRef(group, 'B')
+  const publish = (suggestion: string) =>
+    publishGroup(pi, ctx, group, [
+      {
+        id: 'A',
+        title: '搜索',
+        revision: 1,
+        constraints: ['全局限制'],
+        detail: makeDetail(ctx, {
+          constraints: ['搜索限制'],
+          suggestions: [suggestion],
+          acceptance: ['搜索验收'],
+        }),
+      },
+      {
+        id: 'B',
+        title: '排序',
+        revision: 1,
+        refs: [a],
+        detail: makeDetail(ctx, { acceptance: ['排序验收'] }),
+      },
+    ])
+  publish('建议一')
+  const { listId } = applyChanges(pi, ctx, {
+    changes: [
+      { op: 'add', id: 'W', title: '联调', refs: [a, b, a], detail: { acceptance: ['自写验收'] } },
+      { op: 'add', id: 'D', title: '依赖', dependsOn: ['W'] },
+    ],
+  })
+  const own = workRef('todo:' + listId, 'W', ensureTodo(pi, ctx).active!.tasks[0].workId)
+  const summary = readTodo(pi, ctx)
+  assert.equal(summary.items![0].ref, own)
+  assert.deepEqual(resolveWork(ctx, own).refs, [a, b])
+  assert.deepEqual(
+    summary.items![0].refs!.map((r) => r.ref),
+    [a, b],
+  )
+  assert.doesNotMatch(JSON.stringify(summary), /自写验收|搜索验收|全局限制|建议一/)
+  assert.match(renderReadText(summary), /搜索/)
+  assert.match(renderReadText(summary), new RegExp(own))
+  const part = readTodo(pi, ctx, { id: 'W', ref: a, section: 'constraints' })
+  assert.match(part.workText!, /全局限制[\s\S]*搜索限制/)
+  assert.doesNotMatch(renderReadText(part), /建议一|搜索验收|自写验收/)
+  assert.match(readTodo(pi, ctx, { id: 'W', section: 'acceptance' }).detailText!, /自写验收/)
+  assert.throws(() => readTodo(pi, ctx, { id: 'D', ref: b }), /Unlinked ref/)
+  assert.throws(() => applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'W' }] }), /evidence/)
+  let state = 'running'
+  events.on('work:participants', ({ ref, reply }) => {
+    if (ref !== own && ref !== a) return
+    reply(
+      ['x', 'y'].map((id) => ({
+        id,
+        role: 'worker',
+        state,
+        run: 1,
+        versions: { [a]: before },
+        result: state === 'done' ? '迟到' : undefined,
+      })),
+    )
+  })
+  const before = resolveWork(ctx, a).version
+  const done = applyChanges(pi, ctx, {
+    changes: [
+      { op: 'complete', id: 'W', evidence: '联调通过' },
+      { op: 'complete', id: 'D' },
+    ],
+  })
+  assert.match(renderUpdateText(done), /仍活跃.*x.*y/)
+  state = 'done'
+  publish('建议二')
+  const latest = readTodo(pi, ctx, { id: 'W', detail: true })
+  assert.equal(latest.version, done.version)
+  assert.equal(latest.item!.participants!.length, 2)
+  const defaultRead = readTodo(pi, ctx)
+  assert.deepEqual(defaultRead.items![0].participants![0], {
+    id: 'x',
+    run: 1,
+    role: 'worker',
+    state: 'done',
+    versions: { [a]: before },
+  })
+  for (const result of [latest, defaultRead, readTodo(pi, ctx, { id: 'W' })]) {
+    assert.doesNotMatch(JSON.stringify(result), /迟到/)
+    assert.doesNotMatch(renderReadText(result), /迟到/)
+    assert.match(renderReadText(result), new RegExp(before))
+  }
+  assert.equal(latest.item!.status, 'completed')
+  assert.equal(readTodo(pi, ctx, { id: 'D' }).item!.status, 'completed')
+  assert.deepEqual(latest.item!.refs![0].changedSections, ['suggestions'])
+  assert.match(renderReadText(latest), /版本变化.*实现建议/)
+  assert.equal(latest.item!.evidence!.versions![a], before)
+  applyChanges(pi, ctx, {
+    changes: [
+      {
+        op: 'complete',
+        id: 'W',
+        evidence: '复查通过',
+        verifiedVersions: { [a]: resolveWork(ctx, a).version },
+      },
+    ],
+  })
+  const after = readTodo(pi, ctx, { id: 'W', detail: true }).item!
+  assert.equal(after.evidence!.text, '联调通过')
+  assert.equal(after.evidence!.versions![a], before)
+  assert.equal(after.evidence!.supplements![0].versions![a], resolveWork(ctx, a).version)
+  publishGroup(pi, ctx, group, [])
+  assert.match(renderReadText(readTodo(pi, ctx)), /不可用/)
+  assert.equal(readTodo(pi, ctx, { id: 'W' }).item!.status, 'completed')
+})
+
+test('读取 v3 后来源升至 v4，原清单版本提交和补证均不能隐式确认 v4', () => {
+  const { pi, ctx } = makeHost()
+  const group = 'fixture:versions'
+  const ref = workRef(group, 'T2')
+  const other = workRef(group, 'T3')
+  const publish = (revision: number) =>
+    publishGroup(pi, ctx, group, [
+      { id: 'T2', title: '搜索 ' + revision, revision },
+      { id: 'T3', title: '排序 ' + revision, revision },
+    ])
+  publish(3)
+  applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'W1', title: '联调', refs: [ref, other] }] })
+  const read = () => readTodo(pi, ctx, { id: 'W1', detail: true })
+  const original = read()
+  const v3 = original.item!.refs![0].version!
+  const old = structuredClone(ensureTodo(pi, ctx).active!.tasks[0].baseline)
+  publish(4)
+  const v4 = resolveWork(ctx, ref).version
+  assert.notEqual(v3, v4)
+  const complete = (evidence: string, verifiedVersions?: Record<string, string>, version = read().version) =>
+    applyChanges(pi, ctx, { version, changes: [{ op: 'complete', id: 'W1', evidence, verifiedVersions }] })
+  for (const invalid of [
+    { [ref]: 'fake' },
+    { [ref]: resolveWork(ctx, other).version },
+    { bad: v4 },
+    { [ref]: 3 },
+    {},
+    [],
+    null,
+    { [ref]: v4, bad: v4 },
+  ]) {
+    assert.throws(() => complete('无效', invalid as any), /verifiedVersions/)
+    assert.equal(read().version, original.version)
+  }
+  assert.throws(() => complete('', { [ref]: v3 }), /evidence/)
+  assert.throws(() => complete('按旧版本验证', undefined, original.version), /Review required/)
+  assert.throws(() => complete('只验证一项', { [ref]: v4 }), /Review required/)
+  assert.deepEqual(ensureTodo(pi, ctx).active!.tasks[0].baseline, old)
+  publish(3)
+  complete('按旧版本验证')
+  publish(4)
+  assert.equal(read().item!.evidence!.versions![ref], v3)
+  assert.equal(read().item!.status, 'completed')
+  complete('补充原测试')
+  complete('明确提交旧版本', { [ref]: v3 })
+  assert.deepEqual(ensureTodo(pi, ctx).active!.tasks[0].baseline, old)
+  assert.deepEqual(
+    read().item!.evidence!.supplements!.map((e) => e.versions![ref]),
+    [v3, v3],
+  )
+  assert.match(renderReadText(read()), /版本变化/)
+  complete('复验搜索', { [ref]: v4 })
+  const result = read()
+  assert.deepEqual(result.item!.evidence!.supplements!.at(-1)!.versions, { [ref]: v4 })
+  assert.equal(result.item!.evidence!.versions![ref], v3)
+  assert.ok(!result.warnings?.some((w) => w.startsWith('Changed ' + ref + ' ')))
+  assert.ok(result.warnings?.some((w) => w.startsWith('Changed ' + other + ' ')))
+})
+
+test('基线和最新版本之间的历史指纹仅可用于对应来源，不清除新版本提示', () => {
+  const { pi, ctx } = makeHost()
+  const group = 'fixture:history'
+  const ref = workRef(group, 'T')
+  const publish = (revision: number) =>
+    publishGroup(pi, ctx, group, [{ id: 'T', revision, title: '版本' + revision }])
+  publish(2)
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'W', title: '测试', refs: [ref] }] })
+  publish(3)
+  const v3 = resolveWork(ctx, ref).version
+  publish(4)
+  const historical = { op: 'status', id: 'W', status: 'completed', evidence: '第三版', verifiedVersions: { [ref]: v3 } }
+  assert.throws(() => applyChanges(pi, ctx, { version, changes: [historical] }), /Review required/)
+  const done = applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'W', evidence: '第四版',
+    verifiedVersions: { [ref]: resolveWork(ctx, ref).version } }] })
+  publish(5)
+  const result = applyChanges(pi, ctx, {
+    version: done.version,
+    changes: [
+      { op: 'status', id: 'W', status: 'completed', evidence: '第三版', verifiedVersions: { [ref]: v3 } },
+    ],
+  })
+  assert.equal(readTodo(pi, ctx, { id: 'W', detail: true }).item!.evidence!.supplements![0].versions![ref], v3)
+  assert.match(renderUpdateText(result), /版本变化/)
+})
+
+test('引用更新和校验按批提交，清除引用不改写自有详情', () => {
+  const { pi, ctx } = makeHost()
+  const ref = workRef('external:y', 'K')
+  publishGroup(pi, ctx, 'external:y', [{ id: 'K', title: '来源', revision: 1 }])
+  const { version } = applyChanges(pi, ctx, {
+    changes: [{ op: 'add', id: 'W', title: '自有', detail: { constraints: ['自有内容'] } }],
+  })
+  const update = (refs: string[], v = version) =>
+    applyChanges(pi, ctx, { version: v, changes: [{ op: 'update', id: 'W', refs }] })
+  for (const invalid of [[ref, 'bad'], [''], [1], ref, null]) assert.throws(() => update(invalid as any))
+  assert.equal(readTodo(pi, ctx).version, version)
+  const r = update([ref])
+  assert.equal(readTodo(pi, ctx).items![0].refs![0].ref, ref)
+  update([], r.version)
+  assert.match(readTodo(pi, ctx, { id: 'W', detail: true }).detailText!, /自有内容/)
+  assert.throws(() => readTodo(pi, ctx, { id: 'W', ref }))
+})
+
+test('批量更新后按新范围验收，发布移除项且不重复发布状态变化', () => {
+  const { pi, ctx, emitted } = makeHost()
+  const changes = () => emitted.filter((e) => e.channel === 'work:changed')
+  const added = applyChanges(pi, ctx, {
+    changes: [
+      { op: 'add', id: 'P', title: '父任务' },
+      { op: 'add', id: 'C', title: '子任务', parentId: 'P' },
+    ],
+  })
+  assert.equal(changes().length, 1)
+  const childRef = readTodo(pi, ctx, { id: 'C' }).item!.ref!
+  const done = applyChanges(pi, ctx, {
+    version: added.version,
+    changes: [
+      { op: 'update', id: 'C', goal: '新目标' },
+      { op: 'complete', id: 'C', evidence: '已验证' },
+    ],
+  })
+  assert.equal(readTodo(pi, ctx, { id: 'C' }).item!.status, 'completed')
+  assert.equal(
+    readTodo(pi, ctx, { id: 'C' }).item!.evidence!.taskVersion,
+    resolveWork(ctx, childRef).revision,
+  )
+  assert.equal(changes().length, 2)
+  const revised = applyChanges(pi, ctx, {
+    version: done.version,
+    changes: [{ op: 'update', id: 'P', goal: '更改范围' }],
+  })
+  assert.equal(readTodo(pi, ctx, { id: 'C' }).item!.reverify, true)
+  const started = applyChanges(pi, ctx, { version: revised.version, changes: [{ op: 'start', id: 'C' }] })
+  assert.equal(changes().length, 3)
+  applyChanges(pi, ctx, {
+    version: started.version,
+    changes: [
+      { op: 'cancel', id: 'C' },
+      { op: 'remove', id: 'C' },
+    ],
+  })
+  assert.throws(() => resolveWork(ctx, childRef))
+  assert.equal(changes().length, 4)
+})
+
+test('委派子任务时继承上级工作索引，隔离兄弟任务和详情正文', () => {
+  const { pi, ctx } = makeHost()
+  const source = workRef('fixture:input', 'A')
+  publishGroup(pi, ctx, 'fixture:input', [{ id: 'A', title: '全局来源', revision: 1 }])
+  applyChanges(pi, ctx, {
+    changes: [
+      { op: 'add', id: 'P', title: '父任务', refs: [source], detail: { constraints: ['上级细则'] } },
+      { op: 'add', id: 'C', title: '子任务', parentId: 'P' },
+      { op: 'add', id: 'B', title: '兄弟任务', parentId: 'P' },
+    ],
+  })
+  const child = readTodo(pi, ctx, { id: 'C' }).item!
+  const handoff = expandWork(ctx, [child.ref!])
+  assert.deepEqual(
+    handoff.map((t) => t.id),
+    ['C', 'P', 'A'],
+  )
+  assert.equal(handoff[1].detail?.counts.constraints, 1)
+  assert.doesNotMatch(JSON.stringify(handoff), /兄弟任务|上级细则/)
+})
+
+test('来源已移除时拒绝新增或补充证据，保留既有状态和验收记录', () => {
+  const { pi, ctx } = makeHost()
+  const group = 'external:removed'
+  const ref = workRef(group, 'T2')
+  publishGroup(pi, ctx, group, [{ id: 'T2', title: '来源', revision: 1 }])
+  const original = resolveWork(ctx, ref).version
+  applyChanges(pi, ctx, {
+    changes: [
+      { op: 'add', id: 'W1', title: '未验收', refs: [ref] },
+      { op: 'add', id: 'W2', title: '已验收', refs: [ref] },
+      { op: 'complete', id: 'W2', evidence: '有效验收' },
+    ],
+  })
+  publishGroup(pi, ctx, group, [])
+  const before = ensureTodo(pi, ctx)
+  for (const id of ['W1', 'W2']) {
+    for (const verifiedVersions of [undefined, { [ref]: original }]) {
+      assert.throws(
+        () =>
+          applyChanges(pi, ctx, {
+            changes: [{ op: 'complete', id, evidence: '失效后提交', verifiedVersions }],
+          }),
+        /removed or outside this branch/,
+      )
+    }
+  }
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+})
+
+test('多项变化整批拒绝，只返回分类索引，完整重提后区分不适用和已验证', () => {
+  const { pi, ctx } = makeHost()
+  const group = 'external:reviews'
+  const [a, b, c] = ['A', 'B', 'C'].map((key) => workRef(group, key))
+  const publish = (revision: number) => publishGroup(pi, ctx, group, [
+    { id: 'A', title: '来源甲', revision, refs: [b], constraints: ['全局' + revision] },
+    { id: 'B', title: '来源乙', revision, detail: makeDetail(ctx, { acceptance: ['验收正文' + revision] }) },
+    { id: 'C', title: '不变', revision: 1 },
+  ])
+  publish(1)
+  const { version } = applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'X', title: '本地', detail: { acceptance: ['原文'] } },
+    { op: 'add', id: 'Y', title: '联调', refs: [a, c] },
+    { op: 'add', id: 'Z', title: '另一项', refs: [b] },
+  ] })
+  const before = ensureTodo(pi, ctx)
+  const batch = (reviews?: any[]) => applyChanges(pi, ctx, { version, changes: [
+    { op: 'update', id: 'X', detailPatch: [{ op: 'replace', section: 'acceptance', id: 'A1', text: '新正文' }] },
+    { op: 'complete', id: 'X', evidence: '私有证据' },
+    { op: 'complete', id: 'Y', evidence: '联调通过', reviews },
+    { op: 'complete', id: 'Z', evidence: '已确认', verifiedVersions: reviews ? { [b]: resolveWork(ctx, b).version } : undefined },
+  ] })
+  publish(2)
+  assert.throws(() => batch(), (e) => {
+    assert.ok(e instanceof ReviewRequired)
+    assert.deepEqual(e.changes.map(({ id, ref, sections }) => [id, ref, sections]), [
+      ['Y', a, ['constraints']], ['Y', b, ['acceptance']], ['Z', b, ['acceptance']],
+    ])
+    assert.doesNotMatch(e.message, /[一-龥]|batch|listId/)
+    return true
+  })
+  const rows = () => [
+    { ref: a, version: resolveWork(ctx, a).version, evidence: '限制已验证' },
+    { ref: b, version: resolveWork(ctx, b).version, reason: '仅适用于另一平台' },
+  ]
+  const stale = rows()
+  for (const invalid of [[stale[0]], [stale[0], stale[0]], [{ ...stale[0], reason: '冲突' }], [{ ...stale[1], reason: ' ' }]])
+    assert.throws(() => batch(invalid))
+  publish(3)
+  assert.throws(() => batch(stale), /Review required/)
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+  assert.match(readTodo(pi, ctx, { id: 'X', detail: true }).detailText!, /原文/)
+  assert.equal(batch(rows()).counts.completed, 3)
+  const read = () => readTodo(pi, ctx, { id: 'Y', detail: true }).item!
+  assert.deepEqual(read().evidence!.reviews, rows())
+  assert.deepEqual(read().evidence!.versions, { [a]: rows()[0].version, [c]: resolveWork(ctx, c).version })
+  assert.doesNotMatch(JSON.stringify(readTodo(pi, ctx)), /仅适用于另一平台|限制已验证/)
+  applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'Y', evidence: '补证' }] })
+  assert.equal(read().evidence!.supplements![0].versions![b], undefined)
+  publish(4)
+  assert.equal(read().status, 'completed')
+  const edited = applyChanges(pi, ctx, { version: ensureTodo(pi, ctx).version, changes: [
+    { op: 'reopen', id: 'Y' }, { op: 'update', id: 'Y', goal: '修订目标' },
+  ] })
+  const redo = (reviews?: any[]) => applyChanges(pi, ctx, { version: edited.version,
+    changes: [{ op: 'complete', id: 'Y', evidence: '本轮通过', reviews }] })
+  assert.throws(() => redo(), /Review required/)
+  assert.throws(() => redo(stale), /Review required/)
+  redo(rows())
+  assert.equal(read().evidence!.supplements!.at(-1)!.reviews![1].reason, '仅适用于另一平台')
+})
+
+test('菜单首次追加详情后可继续追加，留空取消不写入', async () => {
+  const { pi, ctx } = makeHost()
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'X', title: '菜单测试' }] })
+  const selections = ['菜单测试', '追加详情条目', '验收细节', '追加详情条目', '验收细节',
+    '追加详情条目', '必须遵守', '返回', '返回']
+  const inputs = ['  首项  ', '第二项', '   ']
+  const notes: string[] = []
+  ctx.hasUI = true
+  ctx.ui = {
+    select: async (_title: string, options: string[]) => {
+      const choice = selections.shift()
+      return choice && options.find((option) => option.includes(choice))
+    },
+    input: async () => inputs.shift(),
+    notify: (message: string) => notes.push(message),
+  }
+  await todoCommand(pi, ctx, 'show')
+  assert.deepEqual(selections, [])
+  assert.deepEqual(inputs, [])
+  assert.equal(notes.length, 2)
+  for (const note of notes) assert.match(note, /^已更新待办/)
+  const state = ensureTodo(pi, ctx)
+  assert.equal(state.version, version + 2)
+  const index = state.active!.tasks[0].detail!
+  assert.equal(index.revision, 2)
+  assert.deepEqual(readDocument(ctx, index), {
+    constraints: [], suggestions: [],
+    acceptance: [{ id: 'A1', text: '首项' }, { id: 'A2', text: '第二项' }],
+  })
+})
+
+test('详情校验错误给出具体中文提示，不暴露工具专用字段', () => {
+  const { pi, ctx } = makeHost()
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'X', title: '任务' }] })
+  const create = { op: 'add', title: '新任务' }
+  const update = { op: 'update', id: 'X' }
+  const patch = (item: unknown) => ({ ...update, detailPatch: [item] })
+  const add = { op: 'add', section: 'acceptance', text: '内容' }
+  const cases: [unknown, RegExp][] = [
+    [{ ...update, detail: {} }, /已有任务请增量编辑详情/],
+    [{ ...create, detailPatch: [add] }, /仅更新已有任务/],
+    [{ ...create, detail: null }, /按分类填写/],
+    [{ ...create, detail: { other: [] } }, /详情分类无效/],
+    [{ ...create, detail: { acceptance: [{ text: '内容' }] } }, /文本条目.*自动分配/],
+    [{ ...update, detailPatch: [] }, /至少一项详情变更/],
+    [patch({ op: 'other' }), /详情编辑操作无效/],
+    [patch({ ...add, section: 'other' }), /详情分类无效/],
+    [patch({ ...add, id: 'A1' }), /请勿填写条目编号.*自动分配/],
+    [patch({ ...add, ref: 'D1' }), /追加条目.*分类和正文/],
+    [patch({ ...add, text: 42 }), /正文必须是文本/],
+    [patch({ op: 'replace', section: 'acceptance' }), /修改条目.*条目编号和新正文/],
+    [patch({ op: 'remove', section: 'acceptance' }), /删除条目.*当前分类和条目编号/],
+    [patch({ op: 'remove', section: 'acceptance', id: '' }), /条目编号无效/],
+    [patch({ op: 'move', section: 'acceptance' }), /移动条目.*条目编号和目标分类/],
+    [patch({ op: 'move', section: 'acceptance', id: 'A1', to: 'other' }), /目标详情分类无效/],
+  ]
+  for (const [change, expected] of cases) {
+    assert.throws(() => applyChanges(pi, ctx, { version, changes: [change as TaskChange] }), (err) => {
+      const message = errorZh(err)
+      assert.match(message, expected)
+      assert.doesNotMatch(message.replace(/^第 1 项变更（X），/, ''), /[a-z]/i)
+      return true
+    })
+  }
+})
+
+test('菜单在录入证据期间来源再变，拒绝过期复核', async () => {
+  const { pi, ctx } = makeHost()
+  const group = 'external:menu'
+  const ref = workRef(group, 'M')
+  const publish = (revision: number) => publishGroup(pi, ctx, group, [{ id: 'M', title: '目标' + revision, revision }])
+  publish(1)
+  applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'W', title: '测试', refs: [ref] }] })
+  publish(2)
+  const notes: string[] = []
+  ctx.hasUI = true
+  ctx.ui = {
+    select: async () => '不适用',
+    input: async () => { publish(3); return '本平台无关' },
+    notify: (s: string) => notes.push(s),
+  }
+  await todoCommand(pi, ctx, 'done W')
+  assert.match(notes.join(' '), /整批未保存/)
+  assert.equal(readTodo(pi, ctx).items![0].status, 'pending')
+  await todoCommand(pi, ctx, 'done W')
+  const first = ensureTodo(pi, ctx).active!.tasks[0].evidence!
+  assert.equal(first.reviews![0].version, resolveWork(ctx, ref).version)
+  assert.deepEqual(first.versions, {})
+})
+
+test('工具参数按操作校验，旧状态调用兼容，中文简介可卸载并避开同名工具', async () => {
+  const { pi, ctx, events } = makeHost()
+  const registered: any[] = []
+  const hooks: Record<string, Function> = {}
+  pi.on = (key: string, fn: Function) => { hooks[key] = fn }
+  pi.registerTool = (tool: any) => registered.push(tool)
+  registerTools(pi)
+  const [read, write] = registered
+  const check = (changes: any[]) => Value.Check(write.parameters, { changes })
+  for (const change of [{ op: 'add', title: 'New' }, { op: 'update', id: 'X' }]) {
+    assert.equal(check([{ ...change, detail: { acceptance: ['Test'] } }]), change.op === 'add')
+    assert.equal(check([{ ...change, detail: { acceptance: [{ id: 'A2', text: 'Verify' }] } }]), false)
+    const add = { op: 'add', section: 'acceptance', text: 'Verify' }
+    assert.equal(check([{ ...change, detailPatch: [add] }]), false)
+    assert.equal(check([{ ...change, detailPatch: [{ ...add, id: 'A2' }] }]), false)
+    assert.equal(check([{ ...change, detail: { acceptance: [{ id: 'A2' }] } }]), false)
+    assert.equal(check([{ ...change, detail: { unknown: [] } }]), false)
+  }
+  for (const row of [{ op: 'add' }, { op: 'restore' }, { op: 'update' }, { op: 'complete' },
+    { op: 'start', id: 'X', evidence: 'x' }, { op: 'bogus', id: 'X' }]) assert.equal(check([row]), false)
+  assert.equal(check([]), false)
+  const rows = Array(100).fill({ op: 'add', title: '一' })
+  assert.equal(check(rows), true)
+  // The limit applies after consecutive detail edits have been grouped.
+  await assert.rejects(write.execute('limit', { changes: [...rows, rows[0]] }, undefined, undefined, ctx), /Change limit/)
+  assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', text: 'Verify' }]), true)
+  assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', itemId: 'A1', text: 'Verify' }]), false)
+  assert.equal(check([{ op: 'move_detail', id: 'X', section: 'acceptance', to: 'constraints' }]), false)
+  const prepared = write.prepareArguments({ changes: [
+    { op: 'add', id: 'X', title: '用户标题', detail: { constraints: ['原样'] } },
+    { op: 'status', id: 'X', status: 'in_progress' }, { op: 'status', id: 'X', status: 'pending' },
+  ] })
+  assert.equal(check(prepared.changes), true)
+  const result = await write.execute('w', prepared, undefined, undefined, ctx)
+  assert.equal(result.details.counts.pending, 1)
+  assert.doesNotMatch(result.content[0].text, /[一-龥]/)
+  const output = await read.execute('r', { id: 'X', detail: true }, undefined, undefined, ctx)
+  const all = read.prepareArguments({ id: 'X', detail: true })
+  assert.deepEqual(all, { id: 'X', section: 'all' })
+  assert.equal(Value.Check(read.parameters, all), true)
+  assert.deepEqual((await read.execute('all', all, undefined, undefined, ctx)).content, output.content)
+  const only = read.prepareArguments({ id: 'X', detail: true, section: 'acceptance' })
+  assert.deepEqual(only, { id: 'X', section: 'acceptance' })
+  assert.doesNotMatch((await read.execute('only', only, undefined, undefined, ctx)).content[0].text, /原样/)
+  assert.deepEqual(read.prepareArguments({ detail: false }), {})
+  await assert.rejects(read.execute('invalid', { section: 'all' }, undefined, undefined, ctx), /requires id/)
+  assert.match(output.content[0].text, /用户标题/)
+  assert.match(output.content[0].text, /原样/)
+  assert.doesNotMatch(output.content[0].text, /待办|必须遵守|任务详情/)
+  const render = (res: any, isError = false) => read.renderResult(res, {}, {}, { isError }).render(150).join('\n')
+  assert.match(render(output), /必须遵守/)
+  assert.match(render({ content: [{ type: 'text', text: 'Unknown task: A' }] }, true), /任务不存在/)
+  const replies: any[] = []
+  const request = () => events.emit('pi:tool-info:zh', { reply: (v: any) => replies.push(v) })
+  pi.getAllTools = () => [read, { ...write, description: 'foreign' }]
+  request()
+  assert.deepEqual(Object.keys(replies[0]), ['todo_read'])
+  hooks.session_shutdown()
+  request()
+  assert.equal(replies.length, 1)
+  pi.getAllTools = () => registered
+  hooks.session_start()
+  hooks.session_start()
+  request()
+  assert.equal(replies.length, 2)
+  assert.match(replies[1].todo_update, /验收/)
+  registerTools({ ...pi, events: undefined })
+})
+
+test('共同层英文错误映射为中文，用户原文与生成的详情标题分开处理', () => {
+  const { pi, ctx } = makeHost()
+  const ref = workRef('fixture:labels', 'T')
+  const constraints = ['## Constraints', '# Task details', '(none)', '## 必须遵守', 'Global acceptance: 原文']
+  publishGroup(pi, ctx, 'fixture:labels', [{
+    id: 'T', title: '来源', revision: 1, constraints: [...constraints, 'Global acceptance: 桌面端可用'], acceptanceCount: 1,
+    detail: makeDetail(ctx, { acceptance: ['保留原文\n## Acceptance\n（无）'] }),
+  }])
+  applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'W', title: '工作', refs: [ref] }] })
+  const result = readTodo(pi, ctx, { id: 'W', ref })
+  assert.ok(result.workText!.startsWith(constraints.join('\n')))
+  const ui = renderReadText(result)
+  assert.ok(ui.includes(constraints.join('\n')))
+  assert.match(result.workText!, /Global acceptance: 桌面端可用/)
+  assert.match(ui, /全局验收：桌面端可用/)
+  assert.doesNotMatch(ui, /Global acceptance: 桌面端可用/)
+  assert.match(ui, /## 验收细节/)
+  assert.match(ui, /保留原文\n  ## Acceptance\n  （无）/)
+  assert.match(errorZh('Work reference removed or outside this branch ' + ref), /来源不可用/)
+  assert.match(errorZh('Expected non-empty text of at most 2000 characters'), /最多 2000/)
+  assert.match(errorZh('Item not found in this section'), /没有该条目/)
+})
+
+test('提交前再次解析同一分支的来源，拒绝校验期间出现的新版本', () => {
+  const { pi, ctx, events } = makeHost()
+  const group = 'fixture:race'
+  const ref = workRef(group, 'T')
+  const publish = (revision: number) => publishGroup(pi, ctx, group, [
+    { id: 'T', title: '来源' + revision, revision },
+  ])
+  publish(1)
+  applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'W', title: '联调', refs: [ref] }] })
+  publish(2)
+  const version = resolveWork(ctx, ref).version
+  const before = ensureTodo(pi, ctx)
+  let changed = false
+  events.on('work:source', () => {
+    if (changed) return
+    changed = true
+    publish(3)
+  })
+  assert.throws(() => applyChanges(pi, ctx, { changes: [
+    { op: 'complete', id: 'W', evidence: '第二版通过', reviews: [{ ref, version, evidence: '测试通过' }] },
+  ] }), (e) => {
+    assert.ok(e instanceof ReviewRequired)
+    assert.equal(e.changes[0].version, resolveWork(ctx, ref).version)
+    assert.notEqual(e.changes[0].version, version)
+    return true
+  })
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+})
+
+test('平铺详情操作与清单更新共享原子批次和变更上限', async () => {
+  const { pi, ctx } = makeHost()
+  const registered: any[] = []
+  pi.on = () => {}
+  pi.registerTool = (tool: any) => registered.push(tool)
+  registerTools(pi)
+  const [, write] = registered
+  const invoke = (changes: unknown[], version?: number) => write.execute('v', { changes, version }, undefined, undefined, ctx)
+  const ids = Array.from({ length: 100 }, (_, i) => 't' + i)
+  await invoke(ids.map(id => ({ op: 'add', id, title: id })))
+  const before = ensureTodo(pi, ctx)
+  const batch = ids.flatMap(id => [
+    { op: 'update', id, goal: 'Goal' },
+    { op: 'add_detail', id, section: 'constraints', text: 'Rule' },
+    { op: 'add_detail', id, section: 'acceptance', text: 'Check' },
+  ])
+  assert(Value.Check(write.parameters, { changes: batch, version: before.version }))
+  await assert.rejects(invoke(batch), /Missing version/)
+  await assert.rejects(invoke([...batch, { op: 'start', id: ids[0] }], before.version), /Change limit/)
+  await assert.rejects(invoke([...batch, {
+    op: 'move_detail', id: ids.at(-1), section: 'suggestions', itemId: 'S1', to: 'constraints',
+  }], before.version), /Item not found/)
+  assert.deepEqual(ensureTodo(pi, ctx), before)
+  const saved = await invoke(batch, before.version)
+  assert.equal(saved.details.version, before.version + 1)
+  assert.equal(saved.details.applied.length, 100)
+  assert.deepEqual(JSON.parse(saved.content[0].text).applied.map((x: any) => x.op), batch.map(x => x.op))
+  const changed = await invoke([
+    { op: 'move_detail', id: 't0', section: 'acceptance', itemId: 'A1', to: 'constraints' },
+    { op: 'replace_detail', id: 't0', section: 'constraints', itemId: 'A1', text: 'Double check' },
+    { op: 'remove_detail', id: 't0', section: 'constraints', itemId: 'C1' },
+  ], saved.details.version)
+  assert.equal(changed.details.version, before.version + 2)
+  const d = ensureTodo(pi, ctx).active!.tasks[0].detail!
+  assert.deepEqual(readDocument(ctx, d).constraints, [{ id: 'A1', text: 'Double check' }])
 })

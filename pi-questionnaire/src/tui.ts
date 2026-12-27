@@ -18,6 +18,8 @@ import {
   type QuestionData,
   type QuestionnaireDetails,
   CUSTOM_OPTION_LABEL,
+  displayAnswer,
+  displayChoices,
   questionRef,
   sanitizeInline,
   sanitizeMultiline,
@@ -556,11 +558,11 @@ function createQuestionnaireComponent(
       const custom = sanitizeMultiline(draft.custom)
       if (qData.multiSelect && custom) {
         return {
-          text: `${labels.length > 0 ? `${labels.join('、')}；` : ''}自定义：${custom}`,
+          text: `${labels.length > 0 ? `${displayChoices(labels)}；` : ''}自定义：${custom}`,
           answered: true,
         }
       }
-      return { text: answer.map((part) => sanitizeMultiline(part)).join('、'), answered: true }
+      return { text: displayChoices(answer), answered: true }
     }
     if (draft.choice === null && draft.custom.trim()) {
       return { text: `自定义：${sanitizeMultiline(answer)}`, answered: true }
@@ -776,9 +778,9 @@ export function renderAskResult(
 ): Text {
   const details = result?.details as QuestionnaireDetails | undefined
   if (!details || typeof details !== 'object' || !Array.isArray(details.answers)) {
-    const raw = result?.content?.find((part) => part?.type === 'text')?.text ?? ''
-    return new Text(theme.fg('muted', sanitizeMultiline(raw)), 0, 0)
+    return new Text(theme.fg('warning', '问卷调用失败或权限受限'), 0, 0)
   }
+  if (details.uiMessage) return new Text(theme.fg('warning', sanitizeInline(details.uiMessage) + ' · 未提交回答'), 0, 0)
   if (details.status === 'cancelled') {
     return new Text(theme.fg('warning', '已取消 · 未提交回答'), 0, 0)
   }
@@ -798,11 +800,11 @@ export function renderAskResult(
       lines.push(
         theme.fg('warning', '○ ') + theme.fg('accent', ref) + ' ' + theme.fg('warning', '（未回答）'),
       )
+      const note = details.unansweredNotes?.[index]
+      if (note) lines.push('  ' + theme.fg('muted', '备注：' + sanitizeMultiline(note)))
       continue
     }
-    const answerText = Array.isArray(answer.answer)
-      ? answer.answer.map((part) => sanitizeMultiline(part)).join('、')
-      : sanitizeMultiline(answer.answer)
+    const answerText = displayAnswer(answer.answer)
     lines.push(theme.fg('success', '✓ ') + theme.fg('accent', ref) + ' ' + theme.fg('text', answerText))
     if (answer.notes) lines.push('  ' + theme.fg('muted', `备注：${sanitizeMultiline(answer.notes)}`))
   }

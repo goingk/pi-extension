@@ -1,22 +1,46 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { existsSync, readFileSync } from 'node:fs'
-import { SessionManager } from '@earendil-works/pi-coding-agent'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { SessionManager, createGrepTool } from '@earendil-works/pi-coding-agent'
 import planMode from '../pi-plan-mode/src/index.ts'
 import questionnaire from '../pi-questionnaire/src/index.ts'
-import { registerDelegation } from '../pi-todo-list/src/delegate.ts'
-import { detailPath, makeDetail, readDetail, storeDir } from '../pi-plan-mode/src/common/storage.ts'
+import { detailPath, readDetail, storeDir } from '../pi-plan-mode/src/common/storage.ts'
 import { home, harness, sample } from './harness.ts'
+
+// Commands launch through a displayed custom message. Keep the real session entry
+// and also verify that the host was asked to start exactly one turn.
+function trackActions(app) {
+  const actions = []
+  const send = app.runtime.sendMessage
+  app.runtime.sendMessage = (message, options) => {
+    if (options?.triggerTurn || message.customType === 'pw:plan:action') actions.push({ message, options })
+    return send(message, options)
+  }
+  return () => {
+    assert.deepEqual(app.messages, [])
+    const entries = app.sm.getBranch().filter((e) => e.customType === 'pw:plan:action')
+    assert.equal(entries.length, actions.length)
+    for (const { message, options } of actions) {
+      assert.equal(options.triggerTurn, true)
+      assert.equal(message.customType, 'pw:plan:action')
+      assert.equal(message.display, true)
+      assert.equal(message.content, 'Start approved plan v' + app.plan().revision + '.')
+      assert.match(message.details.label, /开始执行已批准的方案/)
+    }
+    return actions.length
+  }
+}
 
 test('native SDK callbacks enforce read-only planning, optional questionnaire, compaction and append-only notes', async () => {
   const a = await harness([planMode, questionnaire])
+  const launches = trackActions(a)
   const { sm, command, fire, tool } = a
   sm.appendMessage({ role: 'user', content: '前缀标记', timestamp: Date.now() })
   const before = structuredClone(sm.buildSessionProjection().messages)
   await command('plan', 'start')
   const note = (await fire('before_agent_start'))[0].message
-  assert.match(note.content, /ask_user_question/)
+  assert.doesNotMatch(note.content, /ask_user_question|todo_|spawn_agent|Explorer/)
   a.append(note)
   assert.deepEqual(await fire('before_agent_start'), [])
   assert.deepEqual(sm.buildSessionProjection().messages.slice(0, before.length), before)
@@ -24,7 +48,7 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
     'bash',
     'write',
     'edit',
-    'Agent',
+    'spawn_agent',
     'todo_update',
     'todo_delegate',
     'shell',
@@ -34,96 +58,98 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
     assert.ok((await fire('tool_call', { toolName: name }))[0].block)
   }
   assert.equal((await fire('tool_call', { toolName: 'read' })).length, 0)
-  assert.ok((await fire('tool_call', { toolName: 'read', parentToolCallId: 'nested' }))[0].block)
-  assert.equal((await fire('tool_call', { toolName: 'ask_user_question' })).length, 0)
+  assert.deepEqual(await fire('tool_call', { toolName: 'read', parentToolCallId: 'nested' }), [])
+  assert.ok((await fire('tool_call', { toolName: 'write', parentToolCallId: 'nested' }))[0].block)
+  assert.equal((await fire('tool_call', { toolName: 'ask_user_question' })).length, 1)
   await command('plan', 'settings')
-  assert.ok((await fire('tool_call', { toolName: 'ask_user_question' }))[0].block)
-  assert.match((await fire('before_agent_start'))[0].message.content, /普通文字/)
+  assert.equal((await fire('tool_call', { toolName: 'ask_user_question' })).length, 1)
+  assert.deepEqual(await fire('before_agent_start'), [])
   await tool('plan_submit', sample)
   const index = await tool('plan_read')
   assert.doesNotMatch(JSON.stringify(index), /独有标记/)
   const body = await tool('plan_read', { view: 'task', taskId: 'T1', section: 'constraints' })
-  assert.match(JSON.stringify(body), /独有标记1/)
+  assert.match(body.content[0].text, /## Constraints[\s\S]*独有标记1/)
+  assert.doesNotMatch(body.content[0].text, /必须遵守|任务详情/)
+  const display = a.tools.get('plan_read').definition.renderResult(body, {}, {}, {}).render(100).join(' ')
+  assert.match(display, /必须遵守.*独有标记1/)
   assert.doesNotMatch(JSON.stringify(body), /独有标记2|并发10/)
   sm.appendMessage({ role: 'user', content: '继续', timestamp: Date.now() })
   sm.appendCompaction('测试压缩', sm.getLeafId(), 4096)
   await fire('session_compact')
   const tail = sm.buildSessionProjection().messages.at(-1)
-  assert.match(tail.content, /等待审批/)
+  assert.equal(tail.content, note.content)
+  assert.match(tail.content, /review/)
+  assert.match(tail.content, /Do not implement or delegate implementation until the user approves and starts/)
+  assert.doesNotMatch(tail.content, /plan_read|plan_submit|[一-龥]/)
+  assert.deepEqual(await fire('before_agent_start'), [])
   assert.doesNotMatch(JSON.stringify(tail), /独有标记/)
   await command('plan', 'approve')
   assert.equal(a.plan().status, 'saved')
-  assert.equal(a.messages.length, 0)
-  await assert.rejects(tool('plan_submit', sample), /规划或修订/)
+  assert.equal(launches(), 0)
+  await assert.rejects(tool('plan_submit', sample), /Tool unavailable in this phase/)
+  assert.match(a.notices.at(-1).text, /当前阶段不可用/)
+  const saved = (await fire('before_agent_start'))[0].message
+  assert.match(saved.content, /Await user start/)
+  a.append(saved)
   await command('plan', 'implement')
-  assert.equal(a.plan().status, 'saved')
-  a.ctx.ui.confirm = async () => true
-  await command('plan', 'implement')
-  assert.equal(a.plan().direct, true)
   assert.equal(a.plan().status, 'running')
-  assert.equal(a.messages.length, 1)
+  assert.equal(launches(), 1)
   assert.equal((await fire('tool_call', { toolName: 'write' })).length, 0)
   assert.deepEqual(a.errors(), [])
 })
 
-test('failed handoff retains approval, retries once, display/export are local, no silent confirmation', async () => {
+test('approval and launch are independent, display/export are local, no silent confirmation', async () => {
   const a = await harness([planMode])
+  const launches = trackActions(a)
   await a.command('plan', 'start')
   await a.tool('plan_submit', sample)
   const req = { ctx: a.ctx }
   a.events.emit('pw:plan:implement', req)
-  assert.equal(req.handled, true)
+  assert.equal(req.handled, undefined)
   assert.equal(a.plan().approved, false)
   await a.command('plan', 'implement')
   await a.command('plan', 'fresh')
   assert.equal(a.plan().approved, false)
-  assert.equal(a.messages.length, 0)
+  assert.equal(launches(), 0)
   const output = join(home, 'export.md')
   await a.command('plan', 'export ' + output)
   assert.match(readFileSync(output, 'utf8'), /独有标记1/)
   await a.command('plan', 'export ' + output)
   assert.match(a.errors().at(-1).text, /已存在/)
   await a.command('plan', 'approve')
+  assert.equal(launches(), 0)
   let n = 0
-  a.events.on('pw:todo:probe', ({ accept }) =>
-    accept({
-      version: 1,
-      importPlan: (ctx, plan) => {
-        n++
-        assert.equal(plan.tasks.length, 3)
-        assert.doesNotMatch(JSON.stringify(plan), /独有标记/)
-        if (n === 1) throw Error('模拟导入失败')
-        return { listId: 'a' }
-      },
-    }),
-  )
-  await a.command('plan', 'implement')
-  assert.equal(a.plan().status, 'saved')
-  assert.equal(a.messages.length, 0)
+  a.events.on('pw:todo:probe', () => n++)
   const approval = a.plan().approvalId
   await a.command('plan', 'implement')
   await a.command('plan', 'implement')
   assert.equal(a.plan().approvalId, approval)
   assert.equal(a.plan().status, 'running')
-  assert.equal(n, 2)
-  assert.equal(a.messages.length, 1)
+  assert.equal(n, 0)
+  assert.equal(launches(), 1)
 })
 
 test('fresh handoff only copies the approved plan, not parent conversation; ticket is single-use', async () => {
   const a = await harness([planMode])
   a.sm.appendMessage({ role: 'user', content: '旧历史', timestamp: Date.now() })
+  const launches = trackActions(a)
   await a.command('plan', 'start')
   await a.tool('plan_submit', sample)
   await a.command('plan', 'approve')
-  let b, ticket
+  let b, ticket, freshLaunches
   a.ctx.ui.confirm = async () => true
   a.ctx.newSession = async (opts) => {
     const sm = SessionManager.inMemory(home)
     await opts.setup(sm)
     b = await harness([planMode], sm)
+    freshLaunches = trackActions(b)
+    assert.equal(b.plan().status, 'handoff')
+    assert.equal(b.plan().approvalId, a.plan().approvalId)
+    assert.equal(freshLaunches(), 0)
     await opts.withSession({
       sendUserMessage: async (m, options) => {
         assert.equal(options.expandPromptTemplates, true)
+        assert.match(m, /^\/plan receive [0-9a-f-]{36}$/)
         ticket = m.slice('/plan '.length)
         await b.command('plan', ticket)
       },
@@ -133,77 +159,160 @@ test('fresh handoff only copies the approved plan, not parent conversation; tick
   await a.command('plan', 'fresh')
   assert.deepEqual(a.errors(), [])
   assert.equal(a.plan().status, 'saved')
+  assert.equal(launches(), 0)
   assert.equal(b.plan().status, 'running')
   assert.notEqual(a.plan().owner, b.plan().owner)
-  assert.equal(b.messages.length, 1)
+  assert.equal(freshLaunches(), 1)
   assert.doesNotMatch(JSON.stringify(b.sm.getBranch()), /旧历史|独有标记/)
+  assert.doesNotMatch(JSON.stringify(b.sm.buildSessionProjection().messages), /旧历史|独有标记|plan receive/)
+  assert.equal(b.plan().handoff, undefined)
+  assert.deepEqual(b.errors(), [])
   const detail = b.plan().tasks[0].detail
   assert.match(readDetail(b.ctx, detail), /独有标记1/)
   assert.notEqual(detailPath(a.ctx, detail), detailPath(b.ctx, detail))
   assert.equal(existsSync(join(storeDir(b.plan().owner), 'handoff.json')), false)
   await b.command('plan', ticket)
-  assert.equal(b.messages.length, 1)
+  assert.equal(freshLaunches(), 1)
   assert.match(b.errors()[0].text, /交接标记无效/)
 })
 
-test('subagents RPC receives an isolated prompt, same-count changes get steered, late old replies require verification', async () => {
-  const reports = [],
-    steers = []
-  let job, payload, release
-  const a = await harness([
-    (pi) =>
-      registerDelegation(pi, {
-        get: () => job,
-        bind: (_, id, agentId) => {
-          job.task.agentId = agentId
-        },
-        report: (...args) => reports.push(args.slice(1)),
-      }),
-  ])
-  a.sm.appendMessage({ role: 'user', content: '父会话标记', timestamp: Date.now() })
-  const make = (text) => makeDetail(a.ctx, { acceptance: [text] }, {}, job?.task.detail)
-  const parent = {
-    id: 'P1',
-    title: '父任务',
-    detail: makeDetail(a.ctx, { constraints: ['父任务细节'] }),
-    dependsOn: [],
+test('settings edit exact permissions, cancel safely, keep other keys and enforce proxy and skill boundaries', async (t) => {
+  const path = join(home, 'pi-plan-mode.json')
+  const a = await harness([planMode, questionnaire])
+  const skill = join(home, 'restricted.md')
+  writeFileSync(skill, 'restricted-body')
+  writeFileSync(path, JSON.stringify({ existing: 42 }))
+  t.after(() => unlinkSync(path))
+  a.runtime.getActiveTools = () => [...a.tools.keys(), 'read', 'spawn_agent', 'bash', 'get_subagent_result']
+  a.runtime.getAllTools = () => [
+    ...['read', 'grep'].map((name) => ({ name, sourceInfo: { source: 'builtin' } })),
+    { name: 'spawn_agent', sourceInfo: { source: 'extension' } },
+    { name: 'remote_search', exposure: 'deferred', sourceInfo: { source: 'extension' } },
+  ]
+  a.runtime.getCommands = () => [{ name: 'skill:restricted', source: 'skill', sourceInfo: { path: skill } }]
+  a.sm.appendCustomEntry('pw:interaction:v1', { pw: 1, value: true })
+  const blocked = async (toolName, input = {}, nested = false) =>
+    (await a.fire('tool_call', { toolName, input, parentToolCallId: nested ? 'parent' : undefined })).some(
+      (r) => r.block,
+    )
+  const choose = async (...steps) => {
+    a.ctx.ui.select = async (_, rows) => {
+      const choice = steps.shift()
+      const picked = rows.find((row) => row === choice || row.startsWith(choice + '  ·  '))
+      assert.ok(picked, JSON.stringify({ choice, rows }))
+      return picked
+    }
+    await a.command('plan', 'settings')
+    assert.deepEqual(steps, [])
+    assert.deepEqual(a.errors(), [])
   }
-  job = {
-    listId: 'L1',
-    goal: '登录',
-    constraints: ['兼容 API'],
-    parents: [parent],
-    task: { id: 'T3', title: '刷新', status: 'pending', dependsOn: [], detail: make('标记100') },
-  }
-  a.mock('list', () => ({ agents: [] }))
-  a.mock('spawn', (req) => {
-    payload = req
-    return { id: 'worker' }
+  await a.command('plan', 'start')
+  assert.equal(await blocked('ask_user_question'), true)
+  assert.ok(await blocked('spawn_agent'))
+  await choose('工具', '· spawn_agent', '返回', '保存')
+  assert.ok(await blocked('spawn_agent'), 'declined extra tool')
+  a.ctx.ui.confirm = async () => true
+  await choose('工具', '· spawn_agent', '✓ grep', '返回', '技能', '✓ restricted', '返回', '取消')
+  assert.ok(await blocked('spawn_agent'))
+  await choose('工具', '· spawn_agent', '✓ grep', '返回', '技能', '✓ restricted', '返回', '保存')
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), {
+    existing: 42,
+    tools: { spawn_agent: true, grep: false },
+    skills: { restricted: false },
   })
-  a.mock('get', () => ({ agent: { id: 'worker', status: 'running' } }))
-  a.mock('steer', (req) => {
-    steers.push(req)
-    return new Promise((resolve) => {
-      release = resolve
-    })
+  assert.equal(await blocked('spawn_agent'), false)
+  assert.equal(await blocked('spawn_agent', {}, true), false)
+  assert.ok(await blocked('remote_search', {}, true))
+  await choose('工具', '· remote_search', '返回', '保存')
+  assert.equal(await blocked('remote_search', {}, true), false)
+  assert.ok(await blocked('get_subagent_result'))
+  assert.ok(await blocked('bash'))
+  assert.ok(await blocked('plan_read', { view: 'grep' }))
+  await assert.rejects(a.tool('plan_read', { view: 'grep', pattern: 'x' }), /grep denied during planning/)
+  assert.match(a.notices.at(-1).text, /未允许 grep/)
+  assert.ok(await blocked('read', { path: '@./restricted.md' }))
+  assert.match(a.notices.at(-1).text, /未允许读取该技能/)
+  assert.equal(await blocked('read', { path: 'other.md' }), false)
+  assert.equal((await a.fire('input', { text: '/skill:restricted foo' }))[0].action, 'handled')
+  await a.tool('plan_submit', sample)
+  await a.command('plan', 'approve')
+  assert.ok(await blocked('read', { path: skill }))
+  await assert.rejects(a.tool('plan_read', { view: 'grep', pattern: 'secret' }), /grep denied during planning/)
+  await a.command('plan', 'revise')
+  await choose('工具', '· grep', '返回', '保存')
+  await assert.rejects(a.tool('plan_read', { view: 'grep', path: skill, pattern: 'secret' }), /Skill access denied/)
+  assert.ok(await blocked('grep', { path: home, glob: 'restricted.md' }))
+  const input = { path: home, pattern: 'secret' }
+  assert.equal(await blocked('grep', input), false)
+  assert.equal(input.glob, '!/restricted.md')
+  const nativeGrep = await createGrepTool(home).execute('test', { ...input, pattern: 'restricted-body' })
+  assert.equal(nativeGrep.content[0].text, 'No matches found')
+  const search = await a.tool('plan_read', { view: 'grep', path: home, pattern: 'restricted-body' })
+  assert.equal(search.content[0].text, 'No matches found')
+  a.ctx.hasUI = false
+  a.runtime.setActiveTools = () => {} // Simulate a host that keeps the questionnaire registered.
+  await a.fire('before_agent_start')
+  assert.ok(await blocked('ask_user_question'))
+  const { hiddenDeclarations } = a.tools
+    .get('plan_read')
+    .definition.prepareLoadout({ declared: [{ name: 'ask_user_question' }] })
+  assert.deepEqual(hiddenDeclarations, ['ask_user_question'])
+  a.ctx.hasUI = true
+  writeFileSync(path, '{"tools":{"spawn_agent":"false"}}')
+  await a.fire('before_agent_start')
+  assert.ok(await blocked('spawn_agent'))
+  assert.ok(await blocked('read'))
+  assert.equal(await blocked('plan_read'), false)
+  await a.command('plan', 'archive')
+  assert.equal(await blocked('write'), false)
+  assert.deepEqual(await a.fire('input', { text: '/skill:restricted' }), [])
+})
+
+test('Plan phase note is independent of optional tools and permissions', async () => {
+  const a = await harness([planMode])
+  await a.command('plan', 'start')
+  const note = (await a.fire('before_agent_start'))[0].message
+  a.append(note)
+  a.runtime.getActiveTools = () => ['ask_user_question', 'todo_read', 'spawn_agent', 'plan_read']
+  assert.deepEqual(await a.fire('before_agent_start'), [])
+  const b = await harness([planMode, questionnaire])
+  await b.command('plan', 'start')
+  assert.equal((await b.fire('before_agent_start'))[0].message.content, note.content)
+  await a.tool('plan_submit', sample)
+  await a.command('plan', 'approve')
+  await a.command('plan', 'implement')
+  const running = (await a.fire('before_agent_start'))[0].message
+  assert.doesNotMatch(running.content, /todo_|ask_user_question|spawn_agent|Explorer|独有标记|技术路线|并发10/)
+  assert.match(running.content, /started the approved plan/)
+  const index = JSON.parse(running.content.split('\n')[1])
+  const approved = JSON.parse((await a.tool('plan_read')).content[0].text)
+  assert.deepEqual(index, {
+    planId: approved.planId,
+    revision: approved.revision,
+    goal: sample.goal,
+    constraints: sample.constraints,
+    acceptance: sample.acceptance,
+    tasks: approved.tasks.map(({ id, title, dependsOn, detail, ref }) => ({
+      id, title, dependsOn, counts: detail.counts, ref,
+    })),
   })
-  await a.tool('todo_delegate', { id: 'T3' })
-  assert.equal(payload.type, 'WorkflowExecutor')
-  assert.equal(payload.options.inheritContext, false)
-  assert.equal(payload.options.isolated, true)
-  assert.doesNotMatch(JSON.stringify(payload), /父会话标记|标记100|父任务细节/)
-  const data = JSON.parse(payload.prompt.split('\n').at(-1))
-  assert.match(readFileSync(data.task.path, 'utf8'), /标记100/)
-  assert.equal(data.parentIndexes.length, 1)
-  job.task.detail = make('标记200')
-  a.events.emit('pw:todo:changed', { ctx: a.ctx, task: job.task })
-  assert.equal(steers.length, 1)
-  assert.match(steers[0].message, /"changed":\["acceptance"\]/)
-  assert.doesNotMatch(steers[0].message, /标记200|标记100|父任务细节/)
-  a.events.emit('subagents:completed', { id: 'worker', status: 'completed', result: '旧结果' })
-  release({})
-  a.events.emit('subagents:completed', { id: 'worker', status: 'completed' })
-  assert.equal(reports.length, 1)
-  assert.equal(reports[0][2], false)
-  assert.match(reports[0][3], /复验/)
+  a.append(running)
+  a.runtime.getActiveTools = () => ['plan_read']
+  assert.deepEqual(await a.fire('before_agent_start'), [])
+})
+
+test('allowing a replacement grep tool cannot silently re-enable Pi’s original grep through plan_read', async (t) => {
+  const a = await harness([planMode])
+  a.runtime.getAllTools = () => [{ name: 'grep', sourceInfo: { source: 'extension' } }]
+  await a.command('plan', 'start')
+  const denied = async (toolName, input = {}) =>
+    (await a.fire('tool_call', { toolName, input })).some((r) => r.block)
+  assert.ok(await denied('grep'))
+  assert.ok(await denied('plan_read', { view: 'grep' }))
+  const file = join(home, 'pi-plan-mode.json')
+  writeFileSync(file, JSON.stringify({ tools: { grep: true } }))
+  t.after(() => unlinkSync(file))
+  await a.fire('before_agent_start')
+  assert.equal(await denied('grep'), false)
+  assert.equal(await denied('plan_read', { view: 'grep' }), true)
 })

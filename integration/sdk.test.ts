@@ -1,9 +1,17 @@
+import { execFileSync } from 'node:child_process'
+import { basename } from 'node:path'
+import { cpSync, renameSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { join, resolve } from 'node:path'
-import { readFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { readFileSync, existsSync, writeFileSync, unlinkSync } from 'node:fs'
 import { setTimeout as pause } from 'node:timers/promises'
-import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
+import {
+  createAssistantMessageEventStream,
+  getCurrentTools,
+  getCurrentSystemMessage,
+} from '@earendil-works/pi-ai'
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -14,8 +22,10 @@ import {
 import { home, sample } from './harness.ts'
 import planMode from '../pi-plan-mode/src/index.ts'
 import questionnaire from '../pi-questionnaire/src/index.ts'
-import { registerDelegation } from '../pi-todo-list/src/delegate.ts'
+import todo from '../pi-todo-list/src/index.ts'
+import subagents from '../pi-subagents/src/index.ts'
 import { detailPath, loadState, makeDetail } from '../pi-plan-mode/src/common/storage.ts'
+import { publishGroup, workRef, registerSource, resolveWork } from '../pi-plan-mode/src/work-refs.ts'
 import { PLAN } from '../pi-plan-mode/src/model.ts'
 
 // Use Pi's actual agent loop, tool parser, extension loader and slash command dispatcher.
@@ -29,7 +39,15 @@ async function waitFor(fn, label) {
   }
   throw Error('timed out: ' + label)
 }
-async function createFixture(factories, reply, extensionPaths = []) {
+async function createFixture(
+  factories,
+  reply,
+  extensionPaths = [],
+  skills = [],
+  initial = SessionManager.inMemory(home),
+  excludeTools = [],
+  { useDefaultPrompt = false, select = async () => undefined } = {},
+) {
   const errors = [],
     notes = [],
     requests = []
@@ -41,7 +59,7 @@ async function createFixture(factories, reply, extensionPaths = []) {
   })
   rt.hasConfiguredAuth = () => true
   rt.getAvailableSnapshot = () => rt.getModels()
-  const model = rt.getModel('openai-codex', 'gpt-6.2-sol')
+  const model = rt.getModels()[0]
   assert.ok(model)
   rt.streamSimple = (model, context, options) => {
     const stream = createAssistantMessageEventStream()
@@ -71,15 +89,16 @@ async function createFixture(factories, reply, extensionPaths = []) {
     stream.end()
     return stream
   }
-  const services = { cwd: home, agentDir: home }
+  const services = { cwd: home, agentDir: home, modelRuntime: rt }
   const make = async ({ sessionManager, sessionStartEvent }) => {
     const resourceLoader = new DefaultResourceLoader({
       ...services,
       noSkills: true,
+      skillsOverride: () => ({ skills, diagnostics: [] }),
       noThemes: true,
       noPromptTemplates: true,
       noContextFiles: true,
-      systemPrompt: '父动态系统提示禁止继承',
+      ...(useDefaultPrompt ? {} : { systemPrompt: '父动态系统提示禁止继承' }),
       extensionFactories: factories,
       additionalExtensionPaths: extensionPaths,
     })
@@ -88,6 +107,7 @@ async function createFixture(factories, reply, extensionPaths = []) {
       ...services,
       model,
       modelRuntime: rt,
+      excludeTools,
       sessionManager,
       sessionStartEvent,
       resourceLoader,
@@ -95,7 +115,7 @@ async function createFixture(factories, reply, extensionPaths = []) {
     assert.deepEqual(result.extensionsResult.errors, [])
     return { ...result, services, diagnostics: [] }
   }
-  const first = await make({ sessionManager: SessionManager.inMemory(home) })
+  const first = await make({ sessionManager: initial })
   const runtime = new AgentSessionRuntime(first.session, services, make)
   const bind = (session) =>
     session.bindExtensions({
@@ -109,7 +129,7 @@ async function createFixture(factories, reply, extensionPaths = []) {
           notes.push(m)
           if (level === 'error') errors.push(m)
         },
-        select: async () => undefined,
+        select,
         input: async () => undefined,
         confirm: async () => true,
       },
@@ -133,15 +153,20 @@ test('Pi AgentSessionRuntime actually handles read-only tools, approved state an
   t.after(() => runtime.session.dispose())
   const orig = runtime.session
   assert.ok(orig.extensionRunner.getCommand('plan'))
-  assert.ok(orig.getActiveToolNames().includes('plan_submit'))
+
   await orig.prompt('/plan start')
   await orig.prompt('标记_父上下文')
   assert.equal(existsSync(join(home, 'blocked.md')), false)
-  assert.match(JSON.stringify(requests[1].context.messages), /只读调查/)
+  assert.match(JSON.stringify(requests[1].context.messages), /Investigate and discuss only/)
+  const denied = orig.messages.find((m) => m.role === 'toolResult' && m.toolName === 'write')
+  assert.equal(denied?.isError, true)
+  assert.equal(getCurrentTools(requests[0].context.messages).some((t) => t.name === 'write'), false)
   assert.equal(loadState(orig, PLAN)?.status, 'ready', JSON.stringify(orig.messages.slice(-2)))
   await orig.prompt('/plan approve')
   assert.equal(loadState(orig, PLAN).status, 'saved')
   assert.equal(requests.length, 3)
+  const approvalId = loadState(orig, PLAN).approvalId
+  assert.ok(approvalId)
   await orig.prompt('/plan fresh')
   await waitFor(() => requests.length > 3 || errors.length > 0, 'fresh execution ' + JSON.stringify(errors))
   assert.deepEqual(errors, [])
@@ -151,73 +176,578 @@ test('Pi AgentSessionRuntime actually handles read-only tools, approved state an
   assert.match(readFileSync(detailPath(runtime.session, plan.tasks[0].detail), 'utf8'), /独有标记1/)
   const prompt = JSON.stringify(requests[3].context.messages)
   assert.doesNotMatch(prompt, /标记_父上下文|独有标记|plan receive/)
-  assert.match(prompt, /开始执行已批准/)
+  assert.equal(plan.approvalId, approvalId)
+  assert.match(prompt, /Start approved plan v1\./)
+  assert.match(prompt, /The user started the approved plan/)
+  assert.match(prompt, new RegExp(workRef('plan:' + plan.planId, 'T1', plan.tasks[0].workId)))
+  assert.doesNotMatch(prompt, /技术路线|并发10/)
+  const execution = runtime.session.messages.find((m) => m.customType === 'pw:mode:v1')
+  assert.equal(execution.display, false)
+  const index = JSON.parse(execution.content.split('\n')[1])
+  assert.equal(index.goal, sample.goal)
+  assert.deepEqual(index.constraints, sample.constraints)
+  assert.deepEqual(index.acceptance, sample.acceptance)
+  assert.deepEqual(index.tasks, plan.tasks.map((task) => ({
+    id: task.id, title: task.title, dependsOn: task.dependsOn, counts: task.detail.counts,
+    ref: workRef('plan:' + plan.planId, task.id, task.workId),
+  })))
+  assert.doesNotMatch(JSON.stringify(getCurrentSystemMessage(requests[3].context.messages).sections), /登录接口|完成迭代|技术路线|兼容现存 API/)
+  assert.ok(getCurrentTools(requests[3].context.messages).some((t) => t.name === 'write'))
   await runtime.session.agent.waitForIdle()
+  assert.equal(requests.length, 4)
+  assert.deepEqual(errors, [])
 })
 
-test('real pi-subagents uses a fresh workflow role, with an opt-in detail read only on the second request', async (t) => {
-  let job, reported
-  const delegated = (pi) =>
-    registerDelegation(pi, {
-      get: (c, id) => {
-        if (!job)
-          job = {
-            listId: 'L',
-            goal: '测试目标',
-            constraints: ['共用边界'],
-            parents: [],
-            task: {
-              id,
-              title: '独立任务',
-              dependsOn: [],
-              status: 'pending',
-              detail: makeDetail(c, { constraints: ['单项详情唯一标记'] }),
-            },
-          }
-        return job
-      },
-      bind: (c, id, agentId) => {
-        job.task.agentId = agentId
-      },
-      report: (_c, _id, _agent, ok, summary) => {
-        reported = { ok, summary }
-      },
-    })
-  let childTurns = 0
-  const { runtime, errors, requests } = await createFixture(
-    [delegated],
-    (req, i) => {
-      if (i === 0) return tool('todo_delegate', { id: 'T3' })
-      if (req.model === 'deepseek-v4.1-flash' && childTurns++ === 0) {
-        const message = req.context.messages.find((m) => m.role === 'user')
-        const raw = typeof message.content === 'string' ? message.content : message.content[0].text
-        const line = raw.split('\n').find((l) => l.startsWith('{"version":'))
-        if (line) return tool('read', { path: JSON.parse(line).task.path })
-      }
-      return answer
-    },
-    [resolve('node_modules/@tintinweb/pi-subagents/src/index.ts')],
+test('real Pi filters tools and skills for planning without changing the normal loadout', async (t) => {
+  const file = join(home, 'pi-plan-mode.json')
+  const skills = ['design', 'deploy'].map((name) => {
+    const filePath = join(home, name + '.md')
+    writeFileSync(filePath, 'skill-body-' + name)
+    return {
+      name,
+      filePath,
+      baseDir: home,
+      description: name + '-description',
+      disableModelInvocation: false,
+      sourceInfo: { path: filePath, source: 'test', scope: 'user', origin: 'top-level' },
+    }
+  })
+  writeFileSync(
+    file,
+    JSON.stringify({
+      tools: { ask_user_question: true, spawn_agent: true, list_agents: true, wait_agent: true },
+      skills: { '*': false, design: true },
+    }),
+  )
+  t.after(() => unlinkSync(file))
+  const { runtime, requests, errors, notes } = await createFixture(
+    [planMode, questionnaire, subagents],
+    (_, i) => (i === 0 ? tool('read', { path: skills[1].filePath }) : answer),
+    [],
+    skills,
   )
   const session = runtime.session
   t.after(async () => {
     await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
     session.dispose()
   })
-  assert.deepEqual(errors, [])
-  await session.prompt('父历史禁止继承_秘密标记')
-  const result = session.messages.find((m) => m.role === 'toolResult')
-  assert.ok(result && !result.isError, JSON.stringify([result?.content, errors]))
-  await waitFor(() => reported, 'waiting for isolated worker')
-  const children = requests.filter((r) => r.model === 'deepseek-v4.1-flash')
-  assert.equal(reported.ok, true, reported.summary)
-  assert.ok(children.length > 0)
-  assert.match(JSON.stringify(children[0].context.messages), /独立任务/)
-  assert.match(JSON.stringify(children[0].context), /完成委派给你的单个任务/)
-  assert.doesNotMatch(
-    JSON.stringify(children[0].context),
-    /父历史禁止继承|单项详情唯一标记|父动态系统提示禁止继承/,
-  )
-  assert.equal(children.length, 2)
-  assert.match(JSON.stringify(children[1].context.messages), /单项详情唯一标记/)
+  const names = () => getCurrentTools(requests.at(-1).context.messages).map((t) => t.name)
+  const catalog = () => getCurrentSystemMessage(requests.at(-1).context.messages).sections.skills
+  const original = session.getActiveToolNames()
+  assert.ok(original.includes('spawn_agent') && original.includes('write') && !original.includes('todo_read'))
+  await session.prompt('/plan start')
+  await session.prompt('/skill:deploy forbidden')
+  assert.equal(requests.length, 0)
+  assert.ok(notes.some((m) => m.includes('deploy')))
+  await session.prompt('/skill:design allowed')
+  assert.equal(requests.length, 2)
+  assert.match(catalog(), /design-description/)
+  assert.doesNotMatch(catalog(), /deploy-description/)
+  assert.match(JSON.stringify(requests[1].context.messages), /skill-body-design/)
+  assert.doesNotMatch(JSON.stringify(requests[1].context.messages), /skill-body-deploy/)
+  assert.ok(names().includes('spawn_agent') && names().includes('ask_user_question'))
+  assert.ok(['list_agents', 'wait_agent'].every((n) => names().includes(n)))
+  assert.ok(['write', 'send_message', 'stop_agent', 'resume_agent'].every((n) => !names().includes(n)))
+  assert.deepEqual(session.getActiveToolNames(), original)
+  writeFileSync(file, JSON.stringify({ tools: { ask_user_question: false }, skills: { design: false } }))
+  await session.prompt('next')
+  assert.ok(!names().includes('spawn_agent'))
+  assert.ok(!names().includes('ask_user_question'))
+  assert.match(catalog(), /deploy-description/)
+  assert.doesNotMatch(catalog(), /design-description/)
+  await session.prompt('/plan exit')
+  await session.prompt('/skill:deploy allowed')
+  assert.match(JSON.stringify(requests.at(-1).context.messages), /skill-body-deploy/)
+  assert.deepEqual(names().sort(), original.filter((n) => !['plan_read', 'plan_submit'].includes(n)).sort())
+  assert.match(catalog(), /design-description/)
   assert.deepEqual(errors, [])
 })
+
+test('Pi invokes todo_update during planning and removes access on the next turn without locking /todo', async (t) => {
+  const file = join(home, 'pi-plan-mode.json')
+  writeFileSync(file, JSON.stringify({ tools: { ask_user_question: false, todo_update: true } }))
+  t.after(() => unlinkSync(file))
+  const { runtime, requests, errors } = await createFixture([planMode, todo, questionnaire], (_, i) =>
+    i === 0
+      ? tool('todo_update', { changes: [{ op: 'add', id: 'P1', title: '调查范围' }] })
+      : i === 2
+        ? tool('todo_read', {})
+        : answer,
+  )
+  const session = runtime.session
+  t.after(() => session.dispose())
+  const names = (i) => getCurrentTools(requests[i].context.messages).map((t) => t.name)
+  await session.prompt('/plan start')
+  await session.prompt('记录待调查项')
+  assert.ok(names(0).includes('todo_update'))
+  assert.ok(!names(0).includes('todo_delegate') && !names(0).includes('ask_user_question'))
+  writeFileSync(file, JSON.stringify({ tools: { todo_read: true, ask_user_question: true } }))
+  await session.prompt('/todo add 用户手动添加')
+  await session.prompt('检查清单')
+  assert.ok(
+    names(2).includes('todo_read') &&
+      !names(2).includes('todo_delegate') &&
+      names(2).includes('ask_user_question'),
+  )
+  assert.ok(!names(2).includes('todo_update'))
+  const result = session.messages.find((m) => m.role === 'toolResult' && m.toolName === 'todo_read')
+  assert.equal(result.isError, false)
+  const model = JSON.parse(result.content[0].text)
+  assert.deepEqual(model.items.map((t) => t.title), ['调查范围', '用户手动添加'])
+  assert.equal(model.version, result.details.version)
+  assert.ok(model.items.every((t) => t.status === 'pending' && !('statusLabel' in t)))
+  assert.deepEqual(
+    result.details.items.map((t) => t.title),
+    ['调查范围', '用户手动添加'],
+  )
+  assert.equal(loadState(session, PLAN).status, 'planning')
+  assert.deepEqual(errors, [])
+})
+
+test('native child gets only the work index and opts in to a section read', { timeout: 25000 }, async (t) => {
+  const child = []
+  let ctx, api, input
+  const capture = (pi) => {
+    api = pi
+    registerSource(pi, 'test')
+    pi.on('session_start', (_, c) => {
+      ctx = c
+    })
+  }
+  const { runtime, errors } = await createFixture([capture, subagents], (req) => {
+    const raw = JSON.stringify(req.context.messages)
+    if (raw.includes('CHILD_SCOPE') && !raw.includes('PRIVATE_PARENT')) {
+      child.push(raw)
+      if (child.length === 1) return tool('read', input)
+    }
+    return answer
+  })
+  const session = runtime.session
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+    session.dispose()
+  })
+  assert.deepEqual(errors, [])
+  writeFileSync(
+    join(home, 'subagents', 'Investigator.md'),
+    '---\ndescription: Independent probe\ntools: [read]\n---\nRead the requested category only.\n',
+  )
+  await session.prompt('PRIVATE_PARENT')
+  const detail = makeDetail(ctx, { constraints: ['REQUESTED_TEXT'], suggestions: ['DO_NOT_SEND'] })
+  publishGroup(api, ctx, 'test:one', [{ id: 'A', title: 'CHILD_SCOPE', detail, revision: 1 }])
+  const ref = workRef('test:one', 'A')
+  const index = resolveWork(ctx, ref)
+  input = { path: index.path, ...index.ranges.constraints }
+  const invoke = async (name, args) => {
+    const entry = session.agent.state.tools.find((t) => t.name === name)
+    assert.ok(entry, name)
+    return (await entry.execute('test-' + name, args)).details
+  }
+  const ticket = await invoke('spawn_agent', { role: 'Investigator', task: '检查约束', refs: [ref] })
+  const report = await invoke('wait_agent', { ids: [ticket.id], timeout: 8000 })
+  assert.equal(report.results[0]?.state, 'completed', JSON.stringify(report))
+  assert.equal(child.length, 2)
+  assert.match(child[0], new RegExp(detail.hash))
+  assert.doesNotMatch(child[0], /PRIVATE_PARENT|REQUESTED_TEXT|DO_NOT_SEND|父动态系统提示禁止继承/)
+  assert.match(child[1], /REQUESTED_TEXT/)
+  assert.doesNotMatch(child[1], /DO_NOT_SEND/)
+  assert.deepEqual(errors, [])
+})
+
+test('first ordinary request hides planning tools and cannot read history', async (t) => {
+  const { runtime, requests } = await createFixture([planMode], (_, i) =>
+    i === 0 ? tool('plan_read', { view: 'history' }) : answer,
+  )
+  const session = runtime.session
+  t.after(() => session.dispose())
+  await session.prompt('ordinary conversation')
+  const tools = getCurrentTools(requests[0].context.messages)
+  assert.ok(!tools.some((t) => t.name === 'plan_read' || t.name === 'plan_submit'))
+  assert.ok(session.messages.some((m) => m.role === 'toolResult' && m.toolName === 'plan_read' && m.isError))
+})
+
+test('actual Pi declarations track approval, implementation, archive and tree restoration', async (t) => {
+  const choices = []
+  const select = async (_, options) => {
+    const choice = choices[0]
+    if (!choice || !options.includes(choice)) return undefined
+    return choices.shift()
+  }
+  const { runtime, requests, errors } = await createFixture(
+    [todo, questionnaire, planMode], () => answer, [], [], undefined, [], { select },
+  )
+  const session = runtime.session
+  t.after(() => session.dispose())
+  const sm = session.sessionManager
+  const ask = async (expected, canWrite) => {
+    await session.prompt('check')
+    const messages = requests.at(-1).context.messages
+    const names = getCurrentTools(messages).map((t) => t.name)
+    assert.deepEqual(names.filter((n) => n.startsWith('plan_')).sort(), expected)
+    assert.equal(names.includes('write'), canWrite)
+    assert.equal(names.includes('todo_update'), canWrite)
+    assert.equal(names.includes('ask_user_question'), canWrite)
+    return messages
+  }
+  await ask([], true)
+  await session.prompt('/plan start')
+  const draft = await ask(['plan_read', 'plan_submit'], false)
+  const note = 'The user started planning.'
+  assert.equal(JSON.stringify(draft).split(note).length, 2)
+  const planningLeaf = sm.getLeafId()
+  const submit = session.agent.state.tools.find((t) => t.name === 'plan_submit')
+  await submit.execute('draft', sample)
+  const beforeApproval = requests.length
+  await session.prompt('/plan approve')
+  assert.equal(requests.length, beforeApproval)
+  assert.equal(loadState(session, PLAN).status, 'saved')
+  const saved = await ask(['plan_read'], false)
+  assert.match(JSON.stringify(saved), /Approved and saved. Await user start/)
+  assert.doesNotMatch(JSON.stringify(saved), /Start approved plan v/)
+  const count = requests.length
+  await session.prompt('/plan implement')
+  await waitFor(() => requests.length > count, 'implementation starts')
+  await session.agent.waitForIdle()
+  assert.equal(requests.length, count + 1)
+  assert.match(JSON.stringify(requests[count].context.messages), /Start approved plan v1/)
+  await session.prompt('/plan implement')
+  assert.equal(requests.length, count + 1)
+  const running = await ask(['plan_read'], true)
+  assert.equal(JSON.stringify(running).split('The user started the approved plan.').length, 2)
+
+  await session.prompt('/plan revise')
+  await ask(['plan_read', 'plan_submit'], false)
+  const revision = session.agent.state.tools.find((t) => t.name === 'plan_submit')
+  await revision.execute('revision', { status: 'ready', goal: '修订版目标' })
+  const beforeSave = requests.length
+  choices.push('选择审阅操作…', '批准并仅保存')
+  await session.prompt('/plan review')
+  assert.deepEqual(errors, [])
+  assert.deepEqual(choices, [])
+  assert.equal(requests.length, beforeSave)
+  const v2 = loadState(session, PLAN)
+  assert.equal(v2.revision, 2)
+  assert.equal(v2.status, 'saved')
+  assert.equal(v2.approved, true)
+  const pending = JSON.stringify(await ask(['plan_read'], false))
+  // The first launch stays in history. Saving v2 must only add a waiting notice.
+  assert.equal(pending.split('The user started the approved plan.').length, 2)
+  assert.equal(pending.split('Approved and saved. Await user start.').length, 3)
+  assert.doesNotMatch(pending, /Start approved plan v2|修订版目标/)
+  const beforeLaunch = requests.length
+  await session.prompt('/plan implement')
+  await waitFor(() => requests.length > beforeLaunch, 'revision starts explicitly')
+  await session.agent.waitForIdle()
+  assert.equal(requests.length, beforeLaunch + 1)
+  const launched = requests[beforeLaunch].context.messages
+  assert.ok(getCurrentTools(launched).some((t) => t.name === 'write'))
+  assert.match(JSON.stringify(launched), /Start approved plan v2/)
+  assert.match(JSON.stringify(launched), /修订版目标/)
+  assert.equal(JSON.stringify(launched).split('The user started the approved plan.').length, 3)
+  await session.prompt('/plan archive')
+  const archived = await ask([], true)
+  assert.match(JSON.stringify(archived), /Planning ended/)
+  assert.equal(loadState(session, PLAN).status, 'archived')
+  const oldLeafId = sm.getLeafId()
+  sm.branch(planningLeaf)
+  await session.extensionRunner.emit({ type: 'session_tree', oldLeafId, newLeafId: planningLeaf })
+  assert.equal(loadState(session, PLAN).status, 'planning')
+  const restored = JSON.stringify(await ask(['plan_read', 'plan_submit'], false))
+  assert.equal(restored.split(note).length, 2)
+  assert.doesNotMatch(restored, /Approved and saved|Start approved plan|Planning ended/)
+  assert.deepEqual(errors, [])
+})
+
+test('plan_read cannot recreate host-excluded investigation tools even with explicit permission', async (t) => {
+  const file = join(home, 'pi-plan-mode.json')
+  writeFileSync(file, JSON.stringify({ tools: { ls: true, grep: true, find: true } }))
+  t.after(() => unlinkSync(file))
+  const names = ['ls', 'grep', 'find']
+  const { runtime, errors } = await createFixture(
+    [planMode],
+    (_, i) =>
+      i < names.length ? tool('plan_read', { view: names[i], path: home, pattern: 'test' }) : answer,
+    [],
+    [],
+    undefined,
+    names,
+  )
+  const session = runtime.session
+  t.after(() => session.dispose())
+  await session.prompt('/plan start')
+  await session.prompt('check host exclusions')
+  const results = session.messages.filter((m) => m.role === 'toolResult' && m.toolName === 'plan_read')
+  assert.equal(results.length, 3)
+  for (const [i, r] of results.entries()) {
+    assert.ok(r.isError, r.content[0].text)
+    assert.equal(r.content[0].text, names[i] + ' denied during planning')
+  }
+  assert.deepEqual(errors, [])
+})
+
+test('SDK settings show Chinese summaries alongside registered descriptions without enabling excluded tools', async (t) => {
+  const choices = ['工具', '返回', '取消']
+  let rows
+  const select = async (_, options) => {
+    if (options[0] === '返回') rows = options
+    const choice = choices.shift()
+    assert.ok(options.includes(choice))
+    return choice
+  }
+  const { runtime, requests, errors } = await createFixture(
+    [planMode, questionnaire, todo, subagents], () => answer,
+    [], [], undefined, ['todo_update', 'resume_agent'], { useDefaultPrompt: true, select },
+  )
+  const session = runtime.session
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+    session.dispose()
+  })
+  const active = session.getActiveToolNames()
+  await session.prompt('/plan settings')
+  assert.deepEqual(errors, [])
+  assert.deepEqual(choices, [])
+  assert.equal(requests.length, 0)
+  assert.deepEqual(session.getActiveToolNames(), active)
+  assert.ok(!rows.some((row) => /^(✓|·) (todo_update|resume_agent|plan_read|plan_submit) /.test(row)))
+  for (const [name, summary] of [
+    ['todo_read', /待办/], ['ask_user_question', /用户/], ['spawn_agent', /子任务/],
+  ]) {
+    const tool = session.getAllTools().find((entry) => entry.name === name)
+    const row = rows.find((text) => text.startsWith('· ' + name + '  ·  '))
+    assert.ok(row, name)
+    assert.ok(row.includes(tool.description), row)
+    assert.match(row.slice(0, row.indexOf(tool.description)), summary)
+    assert.ok(row.includes(tool.sourceInfo.path), row)
+  }
+})
+
+test('planning still restricts calls and declarations when the host excludes plan_read', async (t) => {
+  const path = join(home, 'submit-only-blocked.md')
+  const { runtime, requests, errors } = await createFixture(
+    [planMode, todo, questionnaire, subagents],
+    (_, i) => i === 0 ? tool('write', { path, content: 'must not run' }) : answer,
+    [], [], undefined, ['plan_read'], { useDefaultPrompt: true },
+  )
+  const session = runtime.session
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+    session.dispose()
+  })
+  await session.prompt('/plan start')
+  await session.prompt('verify host restrictions')
+  const denied = session.messages.find((m) => m.role === 'toolResult' && m.toolName === 'write')
+  assert.equal(denied?.isError, true)
+  assert.equal(existsSync(path), false)
+  assert.deepEqual(errors, [])
+  const names = getCurrentTools(requests[0].context.messages).map((tool) => tool.name)
+  assert.ok(names.includes('plan_submit') && names.includes('read'))
+  assert.deepEqual(names.filter((name) => !['plan_submit', 'read', 'grep', 'ls', 'find'].includes(name)), [])
+})
+
+test('default SDK prompt has only native snippets and rules with ordinary, partial and planning tools', async (t) => {
+  const config = join(home, 'pi-plan-mode.json')
+  const plugins = [planMode, todo, questionnaire, subagents]
+  const extensionNames = [
+    'plan_read', 'plan_submit', 'todo_read', 'todo_update', 'ask_user_question',
+    'spawn_agent', 'list_agents', 'wait_agent', 'send_message', 'stop_agent', 'resume_agent',
+  ]
+  const ordinary = extensionNames.filter((name) => !name.startsWith('plan_'))
+  async function open(factories, excluded = []) {
+    const app = await createFixture(factories, () => answer, [], [], undefined, excluded, { useDefaultPrompt: true })
+    const session = app.runtime.session
+    t.after(async () => {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+      session.dispose()
+      assert.deepEqual(app.errors, [])
+    })
+    return { session, requests: app.requests }
+  }
+  const native = await open([])
+  async function compare(app, expected) {
+    await app.session.prompt('check default prompt')
+    const messages = app.requests.at(-1).context.messages
+    const declared = getCurrentTools(messages)
+    const extensions = declared.filter((tool) => extensionNames.includes(tool.name))
+    assert.deepEqual(extensions.map((tool) => tool.name).sort(), [...expected].sort())
+    for (const tool of extensions) {
+      assert.ok(tool.description?.length, tool.name)
+      assert.doesNotMatch(tool.description + JSON.stringify(tool.parameters), /[一-龥]/)
+    }
+    // Pi changes its built-in rules when shell and search declarations change.
+    // Compare the actual provider input with a clean SDK using the same native tools.
+    const builtins = declared.map((tool) => tool.name).filter((name) => !extensionNames.includes(name))
+    assert.ok(builtins.includes('read'))
+    if (expected.includes('plan_read')) {
+      assert.deepEqual(builtins.filter((name) => !['read', 'grep', 'ls', 'find'].includes(name)), [])
+    } else {
+      assert.ok(builtins.includes('write'))
+    }
+    native.session.setActiveToolsByName(builtins)
+    await native.session.prompt('native baseline')
+    const baseline = native.requests.at(-1).context.messages
+    assert.deepEqual(getCurrentTools(baseline).map((tool) => tool.name), builtins)
+    const sections = getCurrentSystemMessage(messages).sections
+    const clean = getCurrentSystemMessage(baseline).sections
+    assert.match(sections.tools, /- read:/)
+    assert.match(sections.rules, /Be concise/)
+    assert.equal(sections.tools, clean.tools)
+    assert.equal(sections.rules, clean.rules)
+    assert.deepEqual(sections, clean)
+    assert.doesNotMatch(JSON.stringify(sections), new RegExp(extensionNames.join('|')))
+  }
+  const full = await open(plugins)
+  await compare(full, ordinary)
+  const excluded = ['todo_update', 'stop_agent', 'resume_agent']
+  const partial = await open(plugins, excluded)
+  await compare(partial, ordinary.filter((name) => !excluded.includes(name)))
+  await full.session.prompt('/plan start')
+  await compare(full, ['plan_read', 'plan_submit'])
+  const readOnly = await open(plugins, ['plan_submit'])
+  await readOnly.session.prompt('/plan start')
+  await compare(readOnly, ['plan_read'])
+  writeFileSync(config, JSON.stringify({ tools: {
+    todo_read: true, todo_update: true, ask_user_question: true, list_agents: true, stop_agent: true,
+  } }))
+  t.after(() => unlinkSync(config))
+  await partial.session.prompt('/plan start')
+  await compare(partial, ['plan_read', 'plan_submit', 'todo_read', 'ask_user_question', 'list_agents'])
+  await partial.session.prompt('/plan exit')
+  await compare(partial, ordinary.filter((name) => !excluded.includes(name)))
+})
+
+test(
+  'Pi CLI removes source packages independently while the consumer still delegates existing refs',
+  { timeout: 65000 },
+  async (t) => {
+    const cli = fileURLToPath(new URL('./cli.js', import.meta.resolve('@earendil-works/pi-coding-agent')))
+    const local = (name) => join(home, 'local', name)
+    function pi(op, name) {
+      execFileSync(process.execPath, [cli, op, local(name)], {
+        cwd: home,
+        env: { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: home },
+        encoding: 'utf8',
+        timeout: 15000,
+      })
+    }
+    for (const name of ['pi-plan-mode', 'pi-todo-list', 'pi-subagents']) {
+      cpSync(join('..', name), local(name), {
+        recursive: true,
+        filter: (path) => !['node_modules', 'test', '.git'].includes(basename(path)),
+      })
+      pi('install', name)
+    }
+    const sm = SessionManager.inMemory(home)
+    let session
+    const child = []
+    let failures = [],
+      requests
+    async function close() {
+      if (!session) return
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'reload' })
+      session.dispose()
+      session = undefined
+      assert.deepEqual(failures, [])
+    }
+    t.after(close)
+    async function open() {
+      const app = await createFixture(
+        [],
+        (req) => {
+          const input = JSON.stringify(req.context.messages)
+          if (input.includes('独立委派测试')) child.push(input)
+          return answer
+        },
+        [],
+        [],
+        sm,
+      )
+      session = app.runtime.session
+      requests = app.requests
+      failures = app.errors
+      assert.deepEqual(failures, [])
+    }
+    const execute = async (name, args) => {
+      const d = session.agent.state.tools.find((t) => t.name === name)
+      assert.ok(d, name)
+      return d.execute('cli-' + name, args)
+    }
+    const invoke = async (name, args) => (await execute(name, args)).details
+    await open()
+    writeFileSync(
+      join(home, 'subagents', 'Probe.md'),
+      '---\ndescription: Test\ntools: [read]\n---\n只做调查。',
+    )
+    await session.prompt('/plan start')
+    const submit = session.agent.state.tools.find((t) => t.name === 'plan_submit')
+    assert.ok(submit)
+    await submit.execute('save', sample)
+    await session.prompt('/plan approve')
+    await session.prompt('/plan implement')
+    await waitFor(() => requests.length > 0, 'implementation starts')
+    await session.agent.waitForIdle()
+    const plan = loadState(session, PLAN)
+    assert.equal(plan.status, 'running')
+    const ref = workRef('plan:' + plan.planId, 'T1', plan.tasks[0].workId)
+    await invoke('todo_update', { changes: [{ op: 'add', id: 'W1', title: '独立委派测试', refs: [ref] }] })
+    const list = await execute('todo_read', {})
+    const item = list.details.items[0]
+    const summary = JSON.parse(list.content[0].text).items[0]
+    assert.equal(summary.id, 'W1')
+    assert.equal(summary.title, '独立委派测试')
+    assert.equal(summary.ref, undefined)
+    const task = JSON.parse((await execute('todo_read', { id: 'W1' })).content[0].text).item
+    assert.ok(item.ref)
+    assert.equal(task.ref, item.ref)
+    assert.equal(task.refs[0].ref, ref)
+    await close()
+    pi('remove', 'pi-plan-mode')
+    renameSync(local('pi-plan-mode'), join(home, 'disabled-plan'))
+    await open()
+    assert.ok(!session.extensionRunner.getCommand('plan'))
+    const response = await execute('todo_read', { id: 'W1', ref, section: 'constraints' })
+    const detail = response.details
+    const model = JSON.parse(response.content[0].text)
+    assert.equal(model.item.refs[0].offline, true)
+    assert.match(model.detailText, /## Constraints[\s\S]*独有标记1/)
+    assert.doesNotMatch(model.detailText, /独有标记2|并发10|必须遵守/)
+    assert.match(JSON.stringify(detail), /独有标记1/)
+    assert.match(JSON.stringify(detail), /停用|"offline":true/)
+    await close()
+    pi('remove', 'pi-todo-list')
+    renameSync(local('pi-todo-list'), join(home, 'disabled-todo'))
+    await open()
+    assert.ok(!session.extensionRunner.getCommand('todo'))
+    const ticket = await invoke('spawn_agent', { role: 'Probe', task: '检查工作项', refs: [item.ref] })
+    const report = await invoke('wait_agent', { ids: [ticket.id], timeout: 8000 })
+    assert.equal(report.results[0]?.state, 'completed', JSON.stringify(report))
+    assert.ok(child.length)
+    assert.match(child[0], new RegExp(plan.tasks[0].detail.hash))
+    assert.doesNotMatch(child[0], /独有标记/)
+    assert.deepEqual(report.results[0].offlineRefs.sort(), [item.ref, ref].sort())
+    await close()
+    for (const [name, dir] of [
+      ['pi-plan-mode', 'disabled-plan'],
+      ['pi-todo-list', 'disabled-todo'],
+    ]) {
+      renameSync(join(home, dir), local(name))
+      pi('install', name)
+    }
+    await open()
+    const restored = (await invoke('todo_read', { id: 'W1' })).item
+    assert.equal(restored.ref, item.ref)
+    assert.equal(restored.refs[0].offline, false)
+    assert.equal(restored.refs[0].version, item.refs[0].version)
+    await session.prompt('/plan revise')
+    const draft = loadState(session, PLAN)
+    await invoke('plan_submit', {
+      status: 'ready',
+      baseDraft: draft.draftId,
+      decisions: [{ id: 'D1', text: '修订后要求' }],
+    })
+    await session.prompt('/plan approve')
+    const revised = await invoke('todo_read', { id: 'W1', ref, section: 'acceptance' })
+    assert.match(revised.workText, /修订后要求/)
+    assert.notEqual(revised.item.refs[0].version, restored.refs[0].version)
+  },
+)

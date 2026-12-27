@@ -27,12 +27,12 @@ function detailLabel(text: string, width: number): string {
 export async function reviewWithBuiltinDialogs(
   ctx: ExtensionContext,
   plan: NormalizedReviewData,
-  getDetail: (id: string) => string,
+  getTaskDetail: (id: string) => string,
   readOnly: boolean,
 ): Promise<ReviewAction> {
   if (!ctx?.hasUI || !ctx.ui || typeof ctx.ui.select !== 'function') return 'back'
   const ui = ctx.ui
-  const detailCache = new Map<string, DetailLoadResult>()
+  const taskDetailCache = new Map<string, DetailLoadResult>()
 
   const select = async (title: string, options: string[]): Promise<string | undefined> => {
     try {
@@ -53,18 +53,18 @@ export async function reviewWithBuiltinDialogs(
       return 'unavailable'
     }
   }
-  const loadDetail = (sourceId: string): DetailLoadResult => {
-    const cached = detailCache.get(sourceId)
+  const loadTaskDetail = (sourceId: string): DetailLoadResult => {
+    const cached = taskDetailCache.get(sourceId)
     if (cached) return cached
     let result: DetailLoadResult
     try {
-      const value = typeof getDetail === 'function' ? getDetail(sourceId) : ''
+      const value = typeof getTaskDetail === 'function' ? getTaskDetail(sourceId) : ''
       result = { text: sanitizeText(typeof value === 'string' ? value : value == null ? '' : String(value)) }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       result = { error: sanitizeSingleLine(message) || '未知错误' }
     }
-    detailCache.set(sourceId, result)
+    taskDetailCache.set(sourceId, result)
     return result
   }
 
@@ -136,7 +136,7 @@ export async function reviewWithBuiltinDialogs(
       if (index === undefined) return 'cancel'
       const task = plan.tasks[index]
       if (!task) return 'cancel'
-      const result = await browseDetailPages(taskDetailDocument(plan, index, loadDetail(task.sourceId)))
+      const result = await browseDetailPages(taskDetailDocument(plan, index, loadTaskDetail(task.sourceId)))
       if (result === 'cancel') return 'cancel'
     }
   }
@@ -164,7 +164,7 @@ export async function reviewWithBuiltinDialogs(
         `【关键决策】选择决策（${pageIndex + 1}/${pageCount}）`,
         plan.title,
         '',
-        `共 ${plan.decisions.length} 项。选择后查看完整决策与补充说明。`,
+        `共 ${plan.decisions.length} 项。选择后查看完整决策及其来源。`,
         '请选择下方决策或返回：',
       ].join('\n')
       const choice = await select(title, options)
@@ -184,9 +184,7 @@ export async function reviewWithBuiltinDialogs(
       if (index === undefined) return 'cancel'
       const decision = plan.decisions[index]
       if (!decision) return 'cancel'
-      const result = await browseDetailPages(
-        decisionDetailDocument(plan, index, loadDetail(decision.sourceId)),
-      )
+      const result = await browseDetailPages(decisionDetailDocument(plan, index))
       if (result === 'cancel') return 'cancel'
     }
   }

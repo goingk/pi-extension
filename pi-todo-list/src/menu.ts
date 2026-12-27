@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { detailPath, labels, readDetail, sections, type Section } from './common/storage.ts'
 import { applyChanges, ensureTodo, listHistory, refreshPanel, type TodoCtx } from './core.ts'
-import { detailCountsText, progressStats, safeText, taskStatusLabel, treeEntries } from './render.ts'
+import { changesFor } from './reviews.ts'
+import { errorZh, warningZh, detailCountsText, progressStats, safeText, taskStatusLabel, treeEntries } from './render.ts'
 import type { ChangeResult, TaskChange } from './types.ts'
 
 const BACK = '返回'
@@ -11,7 +12,7 @@ function notify(ctx: ExtensionContext, text: string, level: 'info' | 'warning' |
 }
 
 function fail(ctx: ExtensionContext, err: any): void {
-  notify(ctx, String(err?.message || err), 'error')
+  notify(ctx, errorZh(err), 'error')
 }
 
 async function safeRun(ctx: ExtensionContext, run: () => Promise<void>): Promise<void> {
@@ -38,6 +39,7 @@ function mutate(pi: ExtensionAPI, ctx: ExtensionContext, changes: TaskChange[]) 
 }
 
 function notifyUpdate(ctx: ExtensionContext, result: ReturnType<typeof mutate>): void {
+  for (const warning of result.warnings ?? []) notify(ctx, warningZh(warning), 'warning')
   notify(ctx, `已更新待办 · 版本 v${result.version} · 完成 ${result.counts.completed}/${result.total}`)
 }
 
@@ -67,7 +69,7 @@ export async function todoCommand(pi: ExtensionAPI, ctx: ExtensionContext, raw: 
             version: state.version,
             changes: [{ op: 'complete', id: rest }],
           })
-          notify(ctx, '已更新待办（v' + r.version + '）')
+          notifyUpdate(ctx, r)
         }
         return
       }
@@ -84,8 +86,6 @@ export async function todoCommand(pi: ExtensionAPI, ctx: ExtensionContext, raw: 
         return await addFlow(pi, ctx, rest)
       case 'done':
         return await doneFlow(pi, ctx, rest)
-      case 'import':
-        return await importFlow(pi, ctx)
       case 'history':
         return await historyFlow(pi, ctx)
       case 'archive':
@@ -93,7 +93,7 @@ export async function todoCommand(pi: ExtensionAPI, ctx: ExtensionContext, raw: 
       case 'clear':
         return await clearFlow(pi, ctx)
       case 'help':
-        notify(ctx, '用法：/todo [show|add [标题]|done [编号]|import|history|archive|clear]')
+        notify(ctx, '用法：/todo [show|add [标题]|done [编号]|history|archive|clear]')
         return
       default:
         notify(ctx, '未知子命令：' + safeText(sub, 20), 'warning')
@@ -115,7 +115,6 @@ async function mainMenu(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> 
       { label: '查看清单与任务', run: () => showView(pi, ctx) },
       { label: '添加任务', run: () => addFlow(pi, ctx, '') },
       { label: '完成任务', run: () => doneFlow(pi, ctx, '') },
-      { label: '导入已批准计划', run: () => importFlow(pi, ctx) },
       { label: '历史清单（可恢复）', run: () => historyFlow(pi, ctx) },
       { label: '归档当前清单', run: () => archiveFlow(pi, ctx) },
       { label: '清空当前清单', run: () => clearFlow(pi, ctx) },
@@ -136,7 +135,6 @@ async function mainMenu(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> 
     const item = items.find((i) => i.label === sel)
     if (!item) return
     await safeRun(ctx, item.run)
-    if (sel === '导入已批准计划') return
   }
 }
 
@@ -146,7 +144,7 @@ async function showView(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> 
     const state = ensureTodo(pi, ctx as TodoCtx)
     const list = state.active
     if (!list) {
-      notify(ctx, '当前没有待办清单。可用 /todo add 添加任务，或 /todo import 导入已批准计划。')
+      notify(ctx, '当前没有待办清单。可用 /todo add 添加任务。')
       return
     }
     const stats = progressStats(list.tasks)
@@ -187,15 +185,7 @@ async function taskMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Pr
         notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'start', id }]))
       })
     if (!terminal) add('完成任务（需验收）', () => completeViaMenu(pi, ctx, id))
-    if (!terminal)
-      add('登记执行者编号', async () => {
-        const aid = await prompt(ctx, '分派执行者', '输入执行者标识（留空取消）')
-        if (aid) notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'assign', id, agentId: aid }]))
-      })
-    if (task.agentId && !terminal)
-      add('解除分派（标记待接手）', async () => {
-        notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'unassign', id }]))
-      })
+    if (task.status === 'completed') add('补充验收证据', () => completeViaMenu(pi, ctx, id))
     if (task.status === 'blocked')
       add('解除阻塞', async () => {
         notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'unblock', id }]))
@@ -205,7 +195,7 @@ async function taskMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Pr
         const reason = await prompt(ctx, '阻塞原因', '可选，简要说明')
         if (reason !== undefined) notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'block', id, reason }]))
       })
-    if (!terminal && !task.approved)
+    if (!terminal)
       add('取消任务', async () => {
         const ok = await ctx.ui.confirm(
           '取消任务',
@@ -225,22 +215,17 @@ async function taskMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Pr
         const added = r.applied.find((a) => a.op === 'add')
         notify(ctx, '已添加子任务 ' + (added?.id ?? ''))
       })
-    if (task.approved) {
-      opts.push({
-        label: '（已批准任务：仅可跟踪状态与增补子任务，改目标/依赖需修订计划）',
-        run: async () => {},
-      })
-    } else if (!terminal) {
-      add('编辑标题 / 目标 / 依赖（手动任务）', () => editManual(pi, ctx, id))
-      add('追加详情条目（手动任务）', () => appendDetail(pi, ctx, id))
+    if (!terminal) {
+      add('编辑标题 / 目标 / 依赖', () => editManual(pi, ctx, id))
+      add('追加详情条目', () => appendDetail(pi, ctx, id))
     }
-    if (!task.approved && !terminal && !task.agentId)
-      add('移除手动任务', async () => {
+    if (!terminal && task.status !== 'in_progress')
+      add('移除任务', async () => {
         const ok = await ctx.ui.confirm('移除任务', '确定移除 ' + safeText(task.id, 40) + '？')
         if (ok) notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'remove', id }]))
       })
     add(BACK, async () => {})
-    const header = `任务 ${safeText(task.id, 40)} · ${safeText(task.title, 60)} · ${taskStatusLabel(task)}${task.agentId ? ' @' + safeText(task.agentId, 32) : ''}`
+    const header = `任务 ${safeText(task.id, 40)} · ${safeText(task.title, 60)} · ${taskStatusLabel(task)}`
     const sel = await ctx.ui.select(
       header,
       opts.map((o) => o.label),
@@ -255,17 +240,29 @@ async function completeViaMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: stri
   const state = ensureTodo(pi, ctx as TodoCtx)
   const task = state.active?.tasks.find((t) => t.id === id)
   if (!task) return
+  const reviews: NonNullable<TaskChange['reviews']> = []
+  if (task.status !== 'completed') {
+    for (const { ref, version, sections } of changesFor(ctx, task)) {
+      const names = sections.map((k) => labels[k as Section] ?? '摘要或关联').join('、')
+      const answer = await ctx.ui.select('来源已变化 · ' + ref + ' · ' + version + ' · ' + names,
+        ['已验证', '不适用', BACK])
+      if (!answer || answer === BACK) return
+      const value = await prompt(ctx, answer === '已验证' ? '该来源的验证证据' : '不适用的理由', '留空取消')
+      if (!value) return
+      reviews.push(answer === '已验证' ? { ref, version, evidence: value } : { ref, version, reason: value })
+    }
+  }
   let evidence: string | undefined
-  if (task.approved || task.reverify) {
+  if (task.refs?.length || task.reverify || task.status === 'completed') {
     evidence = await prompt(ctx, '独立验收证据（必填）', '写明已验证的结果与依据（留空取消）')
     if (!evidence) {
-      notify(ctx, '完成已批准任务必须填写独立验收证据。', 'warning')
+      notify(ctx, '本次验收必须填写独立验收证据。', 'warning')
       return
     }
   }
   const r = applyChanges(pi, ctx, {
     version: state.version,
-    changes: [{ op: 'complete', id, ...(evidence ? { evidence } : {}) }],
+    changes: [{ op: 'complete', id, evidence, ...(reviews.length ? { reviews } : {}) }],
   })
   notifyUpdate(ctx, r)
 }
@@ -303,7 +300,7 @@ async function viewDetail(pi: ExtensionAPI, ctx: ExtensionContext, id: string): 
   try {
     text = readDetail(ctx as TodoCtx, d, section)
   } catch (e: any) {
-    notify(ctx, '详情读取失败：' + String(e?.message || e), 'error')
+    notify(ctx, errorZh(e), 'error')
     return
   }
   const lines = text.split('\n').flatMap((line) => safeText(line, 32768).match(/.{1,34}/gu) ?? [])
@@ -329,7 +326,7 @@ async function viewDetail(pi: ExtensionAPI, ctx: ExtensionContext, id: string): 
 async function editManual(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Promise<void> {
   const state = ensureTodo(pi, ctx as TodoCtx)
   const task = state.active?.tasks.find((t) => t.id === id)
-  if (!task || task.approved) return
+  if (!task) return
   const title = await prompt(ctx, `编辑标题（当前：${safeText(task.title, 60)}）`, '留空保持不变')
   const goal = await prompt(
     ctx,
@@ -352,7 +349,7 @@ async function editManual(pi: ExtensionAPI, ctx: ExtensionContext, id: string): 
 async function appendDetail(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Promise<void> {
   const state = ensureTodo(pi, ctx as TodoCtx)
   const task = state.active?.tasks.find((t) => t.id === id)
-  if (!task || task.approved) return
+  if (!task) return
   const choices = sections.map((k) => labels[k] + '（' + k + '）')
   const sel = await ctx.ui.select('选择要追加的详情分类', [...choices, BACK])
   if (!sel || sel === BACK) return
@@ -361,29 +358,17 @@ async function appendDetail(pi: ExtensionAPI, ctx: ExtensionContext, id: string)
   const section = sections[idx]
   const text = await prompt(ctx, '追加到「' + labels[section] + '」的条目文字', '输入文字（留空取消）')
   if (!text) return
-  const change: TaskChange = task.detail
-    ? { op: 'update', id, detailPatch: [{ op: 'add', section, text }] }
-    : { op: 'update', id, detail: { [section]: [text] } }
+  const change: TaskChange = {
+    op: 'update', id, detailPatch: [{ op: 'add', section, text }],
+  }
   notifyUpdate(ctx, applyChanges(pi, ctx, { version: state.version, changes: [change] }))
 }
 
 async function addFlow(pi: ExtensionAPI, ctx: ExtensionContext, arg: string): Promise<void> {
   const state = ensureTodo(pi, ctx)
-  let parentId: string | undefined
-  if (state.active?.source === 'plan') {
-    const tasks = state.active.tasks.filter((t) => !['completed', 'cancelled'].includes(t.status))
-    if (!tasks.length) {
-      notify(ctx, '所有任务均已结束。可归档后新建清单，或重新打开父任务。')
-      return
-    }
-    const names = tasks.map((t) => t.id + ' · ' + safeText(t.title, 60))
-    const choice = await ctx.ui.select('选择拆分所属的父任务', names)
-    parentId = tasks[names.indexOf(choice ?? '')]?.id
-    if (!parentId) return
-  }
   const title = arg || (await prompt(ctx, '新任务标题', '输入任务标题（留空取消）'))
   if (!title) return
-  const r = applyChanges(pi, ctx, { version: state.version, changes: [{ op: 'add', title, parentId }] })
+  const r = applyChanges(pi, ctx, { version: state.version, changes: [{ op: 'add', title }] })
   const added: ChangeResult | undefined = r.applied.find((a) => a.op === 'add')
   notify(ctx, '已添加任务 ' + (added?.id ?? '') + ' · 版本 v' + r.version)
 }
@@ -412,15 +397,8 @@ async function doneFlow(pi: ExtensionAPI, ctx: ExtensionContext, arg: string): P
     id = candidates[idx].id
   }
   const task = list.tasks.find((t) => t.id === id)
-  if (!task) throw Error('任务不存在: ' + safeText(id, 40))
+  if (!task) throw Error('Unknown task: ' + safeText(id, 40))
   await completeViaMenu(pi, ctx, task.id)
-}
-
-async function importFlow(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-  const req: any = { ctx }
-  pi.events.emit('pw:plan:implement', req)
-  if (req.handled) await req.result
-  else notify(ctx, '未找到可导入的已批准计划，请先在 /plan review 中批准方案。', 'warning')
 }
 
 async function historyFlow(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {

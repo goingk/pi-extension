@@ -5,6 +5,7 @@ import {
   type QuestionData,
   type QuestionnaireDetails,
   CUSTOM_OPTION_LABEL,
+  displayAnswer,
   sanitizeInline,
   sanitizeMultiline,
 } from './types.ts'
@@ -114,9 +115,9 @@ async function askSingle(ui: DialogUI, q: QuestionData, signal: AbortSignal | un
 function parseMultiReply(q: QuestionData, raw: string): AnswerValue | undefined {
   const trimmed = sanitizeMultiline(raw)
   if (!trimmed) return undefined
-  const [selectionPart = '', ...customParts] = trimmed.split(/[;；]/)
-  const selection = selectionPart.trim()
-  const custom = customParts.join(';').trim()
+  const separator = trimmed.search(/[;；]/)
+  const selection = separator < 0 ? trimmed : trimmed.slice(0, separator).trim()
+  const custom = separator < 0 ? '' : trimmed.slice(separator + 1).trim()
   const tokens = selection.split(/[\s,，、]+/).filter((token) => token.length > 0)
   const indexes = tokens.map((token) => {
     if (!/^\d+\.?$/.test(token)) return null
@@ -195,18 +196,19 @@ export async function runRpcQuestionnaire(
     if (signal?.aborted) return abortedOutcome(questions)
     const summary = questions.map((q, i) => {
       const a = answers.find((x) => x.questionIndex === i)
+      const note = a?.notes ?? details.unansweredNotes?.[i]
       return (
         i +
         1 +
         '. ' +
         q.header +
         ' · ' +
-        (a ? (Array.isArray(a.answer) ? a.answer.join('、') : a.answer) : '未回答') +
-        (a?.notes ? '（' + a.notes + '）' : '')
+        (a ? displayAnswer(a.answer) : '未回答') +
+        (note ? '（' + note + '）' : '')
       )
     })
     if (details.globalNote) summary.push('全局备注 · ' + details.globalNote)
-    const edits = answers.map((a) => '备注 · 第 ' + (a.questionIndex + 1) + ' 题')
+    const edits = questions.map((_, i) => '备注 · 第 ' + (i + 1) + ' 题')
     const selection = await ui.select(
       ['审阅问卷', ...summary].join('\n'),
       ['提交回答', '全局备注', ...edits, '取消问卷'],
@@ -215,8 +217,9 @@ export async function runRpcQuestionnaire(
     if (signal?.aborted) return abortedOutcome(questions)
     if (selection === '提交回答') return { details, reason: 'submitted' }
     if (!selection || selection === '取消问卷') return cancelledOutcome(questions)
-    const target = answers[edits.indexOf(selection)]
-    if (!target && selection !== '全局备注') return cancelledOutcome(questions)
+    const index = edits.indexOf(selection)
+    const target = answers.find((a) => a.questionIndex === index)
+    if (index < 0 && selection !== '全局备注') return cancelledOutcome(questions)
     const raw = await ui.input(selection, '留空清除备注', dialogOptions(signal))
     if (signal?.aborted) return abortedOutcome(questions)
     if (raw == null) continue
@@ -224,6 +227,9 @@ export async function runRpcQuestionnaire(
     if (target) {
       if (text) target.notes = text
       else delete target.notes
+    } else if (index >= 0) {
+      if (text) (details.unansweredNotes ??= {})[index] = text
+      else if (details.unansweredNotes) delete details.unansweredNotes[index]
     } else if (text) details.globalNote = text
     else delete details.globalNote
   }

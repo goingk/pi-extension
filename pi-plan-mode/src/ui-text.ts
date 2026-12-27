@@ -45,7 +45,6 @@ function safeCount(value: unknown): number {
 
 export interface NormalizedDecision {
   id: string
-  sourceId: string
   text: string
 }
 
@@ -87,7 +86,6 @@ export function normalizeReviewData(
         typeof decision.id === 'string' ? decision.id : String(decision.id ?? `decision-${index + 1}`)
       return {
         id: sanitizeSingleLine(sourceId) || `D${index + 1}`,
-        sourceId,
         text: cleanMultiline(decision.text),
       }
     }),
@@ -326,23 +324,12 @@ export function taskDetailDocument(
   }
 }
 
-export function decisionDetailDocument(
-  plan: NormalizedReviewData,
-  index: number,
-  result?: DetailLoadResult,
-): DetailDocument {
+export function decisionDetailDocument(plan: NormalizedReviewData, index: number): DetailDocument {
   const decision = plan.decisions[index]
   if (!decision) return { title: '决策详情', subtitle: '决策不存在', lines: ['（未找到该决策）'] }
   const lines: string[] = ['决策内容']
   const content = textLines(decision.text)
   lines.push(...(content.length > 0 ? content.map((line) => `  ${line}`) : ['  （空）']))
-  lines.push('', '补充说明')
-  if (result?.error) {
-    lines.push(`（读取失败：${sanitizeSingleLine(result.error)}）`)
-  } else {
-    const detailLines = textLines(result?.text)
-    lines.push(...(detailLines.length > 0 ? detailLines : ['（暂无额外说明）']))
-  }
   return {
     title: '决策详情',
     subtitle: `第 ${index + 1}/${plan.decisions.length} 项 · ${decision.id} · ${plan.title}`,

@@ -12,12 +12,12 @@ const MAX_CARD_HEIGHT = 38
 export async function review(
   ctx: ExtensionContext,
   plan: ReviewData,
-  getDetail: (id: string) => string,
+  getTaskDetail: (id: string) => string,
   readOnly = false,
 ): Promise<ReviewAction> {
   if (!ctx?.hasUI || !ctx.ui) return 'back'
   const isReadOnly = readOnly === true
-  const detailLoader = typeof getDetail === 'function' ? getDetail : () => ''
+  const taskDetailLoader = typeof getTaskDetail === 'function' ? getTaskDetail : () => ''
 
   if (ctx.mode !== 'rpc' && typeof ctx.ui.custom === 'function') {
     try {
@@ -28,7 +28,7 @@ export async function review(
             1,
             Math.min(MAX_CARD_HEIGHT, Math.floor(terminalRows * 0.94), Math.max(1, terminalRows - 2)),
           )
-          return new ReviewComponent(tui, theme, plan, detailLoader, isReadOnly, done, maxHeight)
+          return new ReviewComponent(tui, theme, plan, taskDetailLoader, isReadOnly, done, maxHeight)
         },
         {
           overlay: true,
@@ -47,7 +47,7 @@ export async function review(
   }
 
   if (typeof ctx.ui.select === 'function') {
-    return reviewWithBuiltinDialogs(ctx, normalizeReviewData(plan), detailLoader, isReadOnly)
+    return reviewWithBuiltinDialogs(ctx, normalizeReviewData(plan), taskDetailLoader, isReadOnly)
   }
   return 'back'
 }

@@ -12,33 +12,33 @@ export const RESERVED_LABELS = ['Other', 'Type something.', 'Next', CUSTOM_OPTIO
 export const OptionSchema = Type.Object({
   label: Type.String({
     maxLength: MAX_LABEL_LENGTH,
-    description: '选项显示文本，简洁明确，最多 60 个字符',
+    description: 'Unique choice label. Avoid Other, Type something., Next and custom input labels.',
   }),
-  description: Type.Optional(Type.String({ description: '可选的选项说明：含义、代价或适用场景' })),
+  description: Type.Optional(Type.String({ description: 'Meaning or trade-off.' })),
   preview: Type.Optional(
-    Type.String({ description: '可选的选项预览（Markdown，例如代码、配置或界面草图），选中该项时展示' }),
+    Type.String({ description: 'Markdown shown on focus.' }),
   ),
 })
 
 export const QuestionSchema = Type.Object({
-  question: Type.String({ description: '要询问用户的完整问题，应清晰具体并以问号结尾' }),
+  question: Type.String({ description: 'Full question.' }),
   header: Type.String({
     maxLength: MAX_HEADER_LENGTH,
-    description: '很短的页签标签，例如「方案」「范围」「优先级」，最多 16 个字符',
+    description: 'Short tab title.',
   }),
   options: Type.Array(OptionSchema, {
     minItems: MIN_OPTIONS,
     maxItems: MAX_OPTIONS,
-    description: '2-4 个选项。不要自行添加「自定义回答」行，对话框会自动追加',
+    description: 'Distinct choices.',
   }),
-  multiSelect: Type.Optional(Type.Boolean({ description: '是否允许多选，默认 false（单选）' })),
+  multiSelect: Type.Optional(Type.Boolean({ description: 'Allow multiple answers. Default false.' })),
 })
 
 export const QuestionParamsSchema = Type.Object({
   questions: Type.Array(QuestionSchema, {
     minItems: 1,
     maxItems: MAX_QUESTIONS,
-    description: '要问用户的 1-4 个问题',
+    description: 'Questions in display order.',
   }),
 })
 
@@ -73,6 +73,8 @@ export interface QuestionnaireDetails {
   answers: AnswerDetail[]
   unanswered: number[]
   globalNote?: string
+  unansweredNotes?: Record<number, string>
+  uiMessage?: string
   cancelled: boolean
 }
 
@@ -82,6 +84,7 @@ export interface ExecutionOutcome {
   details: QuestionnaireDetails
   reason: OutcomeReason
   message?: string
+  error?: QuestionnaireError
 }
 
 export type QuestionnaireError =
@@ -133,6 +136,14 @@ export function sanitizeInline(value: unknown): string {
 
 export function sanitizeMultiline(value: unknown): string {
   return sanitizeText(value, true).trim()
+}
+
+export function displayChoices(values: string[]): string {
+  return values.map((value) => JSON.stringify(sanitizeMultiline(value))).join('、')
+}
+
+export function displayAnswer(value: AnswerValue): string {
+  return Array.isArray(value) ? '多选：' + displayChoices(value) : '单选：' + sanitizeMultiline(value)
 }
 
 export function safeCallId(toolCallId: unknown): string {

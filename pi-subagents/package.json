@@ -1,0 +1,47 @@
+{
+  "name": "pi-subagents",
+  "version": "0.1.0",
+  "description": "Manage independent, role-based Pi subagents with asynchronous execution and session recovery.",
+  "keywords": [
+    "pi",
+    "pi-extension",
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goingk/pi-extension.git",
+    "directory": "pi-subagents"
+  },
+  "homepage": "https://github.com/goingk/pi-extension/tree/main/pi-subagents",
+  "bugs": {
+    "url": "https://github.com/goingk/pi-extension/issues"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-tui": "1.12.0",
+    "@types/node": "26.6.12",
+    "typebox": "1.3.27",
+    "typescript": "7.1.2"
+  },
+  "files": [
+    "src",
+    "templates",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

@@ -91,7 +91,7 @@ export class ReviewComponent implements Component {
   private readonly tui: TUI
   private readonly readOnly: boolean
   private readonly done: (action: ReviewAction) => void
-  private readonly detailLoader: (id: string) => string
+  private readonly taskDetailLoader: (id: string) => string
   private readonly maxHeight: number
   private readonly expanded: Record<SectionKey, boolean> = {
     goal: true,
@@ -102,7 +102,7 @@ export class ReviewComponent implements Component {
     acceptance: true,
   }
   private readonly expandedTasks = new Set<number>()
-  private readonly detailCache = new Map<string, DetailLoadResult>()
+  private readonly taskDetailCache = new Map<string, DetailLoadResult>()
   private selectedKey = 'section:goal'
   private lastContentKey = 'section:goal'
   private pendingReveal = false
@@ -116,7 +116,7 @@ export class ReviewComponent implements Component {
     tui: TUI,
     theme: Theme,
     plan: ReviewData,
-    getDetail: (id: string) => string,
+    getTaskDetail: (id: string) => string,
     readOnly: boolean,
     done: (action: ReviewAction) => void,
     maxHeight?: number,
@@ -126,7 +126,7 @@ export class ReviewComponent implements Component {
     this.plan = normalizeReviewData(plan)
     this.readOnly = readOnly
     this.done = done
-    this.detailLoader = typeof getDetail === 'function' ? getDetail : () => ''
+    this.taskDetailLoader = typeof getTaskDetail === 'function' ? getTaskDetail : () => ''
     const terminalRows = Math.max(1, Math.floor(tui.terminal?.rows ?? 24))
     const availableHeight = Math.min(
       MAX_CARD_HEIGHT,
@@ -504,29 +504,28 @@ export class ReviewComponent implements Component {
   private openTaskDetail(index: number): void {
     const task = this.plan.tasks[index]
     if (!task) return
-    const loaded = this.loadDetail(task.sourceId)
+    const loaded = this.loadTaskDetail(task.sourceId)
     this.enterDetail(taskDetailDocument(this.plan, index, loaded))
   }
 
   private openDecisionDetail(index: number): void {
     const decision = this.plan.decisions[index]
     if (!decision) return
-    const loaded = this.loadDetail(decision.sourceId)
-    this.enterDetail(decisionDetailDocument(this.plan, index, loaded))
+    this.enterDetail(decisionDetailDocument(this.plan, index))
   }
 
-  private loadDetail(sourceId: string): DetailLoadResult {
-    const cached = this.detailCache.get(sourceId)
+  private loadTaskDetail(sourceId: string): DetailLoadResult {
+    const cached = this.taskDetailCache.get(sourceId)
     if (cached) return cached
     let result: DetailLoadResult
     try {
-      const value = this.detailLoader(sourceId)
+      const value = this.taskDetailLoader(sourceId)
       result = { text: sanitizeText(typeof value === 'string' ? value : value == null ? '' : String(value)) }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       result = { error: sanitizeSingleLine(message) || '未知错误' }
     }
-    this.detailCache.set(sourceId, result)
+    this.taskDetailCache.set(sourceId, result)
     return result
   }
 

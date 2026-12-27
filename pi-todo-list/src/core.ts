@@ -281,9 +281,8 @@ function cleanLine(value: unknown, max: number, label: string): string {
 }
 
 function optionalGoal(value: unknown): string | undefined {
-  if (value === undefined || value === null) return undefined
-  if (typeof value !== 'string') throw Error('Invalid goal')
-  if (!value.trim()) return undefined
+  if (value === undefined || value === '') return undefined
+  if (typeof value !== 'string' || /^[\s\u0085]+$/.test(value)) throw Error('Invalid goal')
   return cleanLine(value, 1600, 'goal')
 }
 

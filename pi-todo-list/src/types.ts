@@ -145,7 +145,8 @@ export interface TaskChange {
   op: ChangeOp | string
   id?: string
   title?: string
-  goal?: string | null
+  /** Omit to preserve an existing goal. Only the empty string clears it. */
+  goal?: string
   parentId?: string | null
   dependsOn?: string[]
   refs?: string[]

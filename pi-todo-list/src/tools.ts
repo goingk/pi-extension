@@ -37,7 +37,7 @@ const change = T.Union([
   T.Object({
     op: T.Literal('update', { description: 'Reopen closed tasks before editing.' }),
     id: str, title: opt(str),
-    goal: opt(T.String({ description: 'Omit to keep. Use "" only to clear this task\'s goal.' })),
+    goal: opt(T.String({ description: 'Omit to keep. Only "" clears the goal. Whitespace alone is invalid.' })),
     ...links, dependsOn: prerequisites,
     status: opt(T.String({
       enum: ['pending', 'in_progress', 'blocked'],
@@ -141,7 +141,7 @@ function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }
 }
 
 const descriptions = {
-  todo_read: 'Read {} first for session todos and version. Use id for a handoff ref, section "all" for item IDs, details and evidence.',
+  todo_read: 'For one known task, pass id directly for its summary, handoff ref and list version. Use {} to find tasks or check overall progress. Add section "all" for item IDs, details and evidence.',
   todo_update: 'Submit exactly the requested steps in one ordered atomic batch. Group fields per task in one add or update. ' +
     'Select the effective revision first. Match each ID and title to its own goal and direct prerequisites. Cross-check repeated dependencies against both records. ' +
     'Copy verbatim text without delimiters. Detail files are read-only. Complete children before parents. ' +

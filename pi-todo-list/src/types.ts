@@ -162,6 +162,13 @@ export interface UpdateInput {
 }
 
 export interface ChangeResult {
+  title?: string
+  goal?: string
+  parentId?: string | null
+  dependsOn?: string[]
+  refs?: string[]
+  reason?: string
+  detailItemIds?: string[]
   op: string
   id?: string
   status?: string
@@ -181,6 +188,7 @@ export interface UpdateResult {
 }
 
 export interface WorkRefSummary {
+  indirect?: boolean
   revision?: number
   globalGoal?: string
   constraintsCount?: number
@@ -275,6 +283,7 @@ export interface ReadSummary {
   items?: TaskSummary[]
   item?: TaskSummary
   ref?: string
+  sourceInfo?: Pick<WorkRefSummary, 'id' | 'title' | 'goal' | 'globalGoal'>
   workText?: string
   workBodyStart?: number
   workHeaderZh?: string

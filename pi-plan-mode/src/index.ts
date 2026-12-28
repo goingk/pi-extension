@@ -87,7 +87,8 @@ function shortIndex(p: Plan) {
     ref: workRef('plan:' + p.planId, t.id, t.workId),
   }))
   const needsBody = !tasks.length || tasks.some(t => !t.counts || !Object.values(t.counts).some(Boolean))
-  const requirements = needsBody ? { body: markdownBody(p), decisions: p.decisions } : {}
+  const requirements = needsBody ? { body: markdownBody(p), decisions: p.decisions } :
+    { next: 'Body and decisions omitted. Use plan_read({"view":"plan"}) when relevant.' }
   const full = JSON.stringify({ ...globals, tasks, ...requirements })
   if (full.length <= indexBudget) return full
 
@@ -95,11 +96,11 @@ function shortIndex(p: Plan) {
   const overview = {
     taskCount: tasks.length,
     independentTaskCount: independent.length,
-    next: (tasks.length ? 'Use plan_read({}) for the full index or plan_read({"view":"task","taskId":"..."}) for details. ' : '') +
+    next: (tasks.length ? 'Use plan_read({}) for the full index or plan_read({"view":"task","id":"..."}) for details. ' : '') +
       'Read missing requirements with plan_read({"view":"plan"}) before implementing. ' +
       'If plan_read is unavailable, pause and tell the user which requirements are missing.',
   }
-  let summary = { ...globals, ...overview, ...requirements }
+  let summary = { ...globals, ...requirements, ...overview }
   if (JSON.stringify(summary).length > indexBudget) summary = { ...globals, ...overview }
   const compact = JSON.stringify(summary)
   if (compact.length > indexBudget) return JSON.stringify({ ...overview, title: p.title })

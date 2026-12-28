@@ -69,6 +69,21 @@ export function refEditor(ctx: TodoCtx, local: ReadonlySet<string>) {
   }
 }
 
+// A branch may publish work unrelated to the active list. Never use the global
+// index alone to authorize a read, or pick one task when several share a source.
+export function hasSource(ctx: TodoCtx, tasks: Task[], ref: string) {
+  const roots = new Set(tasks.flatMap(task => task.refs ?? []))
+  if (roots.has(ref)) return true
+  for (const root of roots) {
+    try {
+      if (expandWork(ctx, [root]).some(item => item.ref === ref)) return true
+    } catch {
+      // An unavailable chain cannot authorize a read. Other roots may still do so.
+    }
+  }
+  return false
+}
+
 export function describeWork(pi: ExtensionAPI, ctx: TodoCtx, list: TodoList, task: Task, out: TaskSummary) {
   out.ref = taskRef(list, task)
   const sources = new Map<string, WorkRefSummary>()
@@ -79,6 +94,7 @@ export function describeWork(pi: ExtensionAPI, ctx: TodoCtx, list: TodoList, tas
         const { ref, title, id, goal, globalGoal, revision, version, offline, refs } = item
         if (sources.has(ref)) continue
         const source: WorkRefSummary = {
+          ...(!task.refs?.includes(ref) ? { indirect: true } : {}),
           ref,
           title,
           id,

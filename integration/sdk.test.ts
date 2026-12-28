@@ -366,6 +366,39 @@ test('first ordinary request hides planning tools and cannot read history', asyn
   assert.ok(session.messages.some((m) => m.role === 'toolResult' && m.toolName === 'plan_read' && m.isError))
 })
 
+test('Pi keeps task acceptance on submission and rejects misspelled fields before saving', async (t) => {
+  const content = { status: 'ready', title: '本地导出', goal: '无网可导出', body: '先生成，再检查' }
+  const task = { id: 'E1', title: '本地生成' }
+  const steps = [
+    tool('plan_submit', { ...content, tasks: [{ ...task, acceptence: ['不得丢失'] }] }),
+    tool('plan_submit', { ...content, tasks: [{ ...task, acceptance: ['生成 CSV'] }] }),
+    tool('plan_submit', { status: 'ready', tasks: [{ id: task.id, remove: 'true' }] }),
+    tool('plan_submit', { status: 'ready', tasks: [{ id: 'E2', title: '校验', acceptance: [1, false, null] }] }),
+    tool('plan_read', { view: 'task', id: 'E1', section: 'acceptance' }),
+    tool('plan_read', { view: 'task', taskId: 'E1', section: 'acceptance' }),
+  ]
+  const { runtime } = await createFixture([planMode], (_, i) => steps[i] && { ...steps[i], id: 'validate-' + i })
+  const session = runtime.session
+  t.after(() => session.dispose())
+  await session.prompt('/plan start')
+  await session.prompt('请提交方案并核对工作项验收条件')
+  const results = session.messages.filter(m => m.role === 'toolResult')
+  assert.equal(results.length, steps.length)
+  assert.equal(results[0].isError, true)
+  assert.match(results[0].content[0].text, /acceptence/)
+  assert.deepEqual(results.map(r => !!r.isError), [true, false, true, true, false, false])
+  const saved = loadState(session, PLAN)
+  assert.equal(saved.status, 'ready')
+  assert.deepEqual(saved.tasks.map(t => t.id), [task.id])
+  for (const result of results.slice(4)) {
+    const row = JSON.parse(result.content[0].text)
+    assert.equal(row.id, task.id)
+    assert.equal(row.baseDraft, saved.draftId)
+    assert.match(row.detailText, /生成 CSV/)
+    assert.doesNotMatch(row.detailText, /不得丢失/)
+  }
+})
+
 test('actual Pi declarations track approval, implementation, archive and tree restoration', async (t) => {
   const choices = []
   const select = async (_, options) => {
@@ -699,8 +732,8 @@ test(
     assert.equal(summary.ref, undefined)
     const task = JSON.parse((await execute('todo_read', { id: 'W1' })).content[0].text).item
     assert.ok(item.ref)
-    assert.equal(task.ref, item.ref)
-    assert.equal(task.refs[0].ref, ref)
+    assert.equal(task.selfRef, item.ref)
+    assert.equal(task.sources[0].ref, ref)
     await close()
     pi('remove', 'pi-plan-mode')
     renameSync(local('pi-plan-mode'), join(home, 'disabled-plan'))
@@ -709,7 +742,9 @@ test(
     const response = await execute('todo_read', { id: 'W1', ref, section: 'constraints' })
     const detail = response.details
     const model = JSON.parse(response.content[0].text)
-    assert.equal(model.item.refs[0].offline, true)
+    assert.equal(model.item.sources[0].offline, true)
+    const byRef = await execute('todo_read', { ref, section: 'constraints' })
+    assert.equal(JSON.parse(byRef.content[0].text).detailText, model.detailText)
     assert.match(model.detailText, /## Constraints[\s\S]*独有标记1/)
     assert.doesNotMatch(model.detailText, /独有标记2|并发10|必须遵守/)
     assert.match(JSON.stringify(detail), /独有标记1/)

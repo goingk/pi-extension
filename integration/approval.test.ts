@@ -25,15 +25,17 @@ const read = async (a, opts = {}) => {
   for (const row of model.items ?? []) {
     assert.equal(row.ref, undefined)
     assert.equal(row.refs, undefined)
+    assert.equal(row.selfRef, undefined)
+    assert.equal(row.sources, undefined)
     assert.equal(row.participants, undefined)
     assert.equal(row.evidence, undefined)
   }
   if (details.item) {
-    assert.equal(model.item.ref, details.item.ref)
+    assert.equal(model.item.selfRef, details.item.ref)
     assert.deepEqual(summary(model.item), summary(details.item))
-    const sources = row => row.refs?.map(({ ref, changedSections }) => [ref, changedSections])
-    assert.deepEqual(sources(model.item), sources(details.item))
-    for (const source of model.item.refs ?? []) assert.equal(source.version, undefined)
+    const sources = rows => rows?.map(({ ref, changedSections }) => [ref, changedSections])
+    assert.deepEqual(sources(model.item.sources), sources(details.item.refs))
+    for (const source of model.item.sources ?? []) assert.equal(source.version, undefined)
     assert.equal(model.item.detail?.file, undefined)
     assert.equal(model.item.detail?.hash, undefined)
     const all = !opts.ref && (opts.detail || opts.section === 'all')
@@ -121,6 +123,37 @@ test('a real fork keeps local details but isolates list progress, tree follows t
   await a.fire('session_tree', { oldLeafId: branch, newLeafId: started })
   assert.equal((await read(a)).items[0].status, 'in_progress')
   assert.equal((await read(await harness([todo]))).listId, null)
+})
+
+test('a shared plan source is readable by ref only while linked on the active branch', async () => {
+  const a = await harness([planMode, todo])
+  await a.command('plan', 'start')
+  await a.tool('plan_submit', sample)
+  await a.command('plan', 'approve')
+  const [one, two] = JSON.parse((await a.tool('plan_read')).content[0].text).tasks.map(t => t.ref)
+  await a.command('plan', 'implement')
+  await update(a, [{ op: 'add', id: 'A', title: '准备材料' }])
+  const unlinkedLeaf = a.sm.getLeafId()
+  const query = { ref: one, section: 'constraints' }
+  await assert.rejects(read(a, query), /[Uu]nlinked/)
+  await update(a, [
+    { op: 'add', id: 'B', title: '第一次检查', refs: [one] },
+    { op: 'add', id: 'C', title: '第二次检查', refs: [one] },
+  ])
+  const linkedLeaf = a.sm.getLeafId()
+  const source = await read(a, query)
+  assert.equal(source.item, undefined)
+  assert.match(source.workText, /兼容现存 API/)
+  assert.match(source.workText, /独有标记1/)
+  assert.doesNotMatch(source.workText, /独有标记2/)
+  await assert.rejects(read(a, { ...query, id: 'A' }), /[Uu]nlinked/)
+  await assert.rejects(read(a, { ref: two }), /[Uu]nlinked/)
+  a.sm.branch(unlinkedLeaf)
+  await a.fire('session_tree', { oldLeafId: linkedLeaf, newLeafId: unlinkedLeaf })
+  await assert.rejects(read(a, query), /[Uu]nlinked/)
+  a.sm.branch(linkedLeaf)
+  await a.fire('session_tree', { oldLeafId: unlinkedLeaf, newLeafId: linkedLeaf })
+  assert.equal((await read(a, query)).workText, source.workText)
 })
 
 test('one independent goal links T2 and T3, follows only approvals and preserves evidence and downstream state', async () => {
@@ -214,7 +247,11 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   })
   await a.command('plan', 'approve')
   await a.command('plan', 'implement')
-  await assert.rejects(read(a, query), removed(two))
+  await assert.rejects(read(a, query), (e) => {
+    assert.equal(e.message.split('\n')[0], removed(two).message)
+    assert.match(e.message, /todo_read/)
+    return true
+  })
   assert.equal((await read(a)).items[0].status, 'completed')
   assert.deepEqual(a.errors(), [])
 })

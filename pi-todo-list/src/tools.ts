@@ -46,9 +46,9 @@ const change = T.Union([
   T.Object({ op: T.Literal('restore'), listId: str }, strict),
 ])
 const readParams = T.Object({
-  id: opt(T.String({ description: 'Local task. Required with section or ref.' })),
+  id: opt(T.String({ description: 'Exact local task ID from todo_read({}).' })),
   section: opt(T.String({ enum: ['constraints', 'suggestions', 'acceptance', 'all'] })),
-  ref: opt(T.String({ description: 'Exact refs[].ref for a linked source.' })),
+  ref: opt(T.String({ description: 'Exact sources[].ref. With id, check the task link.' })),
   includeHistory: opt(T.Boolean()),
 }, strict)
 const updateParams = T.Object({
@@ -66,7 +66,7 @@ function prepareRead(args: any) {
 function prepare(args: any) {
   if (args?.version !== undefined && !Number.isSafeInteger(args.version))
     throw Error('Invalid version')
-  if (!Array.isArray(args?.changes)) throw Error('Missing changes')
+  if (!Array.isArray(args?.changes)) throw Error('Missing changes. Supply a non-empty changes array. Use todo_read({}) for existing IDs.')
   const updated = { ...args, changes: args.changes.map((row: any) => {
     if (row?.op !== 'status') return row
     const { status, ...fields } = row
@@ -81,7 +81,9 @@ function prepare(args: any) {
     const schema = change.anyOf.find(s => Value.Check(s.properties.op, row?.op))
     const issue = schema && [...Value.Errors(schema, row)][0]
     let hint = issue ? (issue.instancePath + ' ' + issue.message).trim() : 'Unknown operation'
-    if (row?.reviews !== undefined || row?.verifiedVersions !== undefined)
+    if (schema && 'id' in schema.properties && row?.op !== 'add' && !row?.id)
+      hint = 'Missing task id. Use todo_read({}) for IDs and titles.'
+    else if (row?.reviews !== undefined || row?.verifiedVersions !== undefined)
       hint = 'Use complete with optional evidence. Source reviews are no longer needed.'
     else if (row?.detail && Object.hasOwn(row.detail, 'goal'))
       hint = 'Put goal next to title, outside detail.'
@@ -129,8 +131,8 @@ function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }
 }
 
 const descriptions = {
-  todo_read: 'Use {} for progress or id directly for a task, refs, warnings and list version. Add section "all" for details, item IDs and results.',
-  todo_update: 'Apply up to 100 logical changes in order, atomically. Keep goals and direct dependsOn IDs specific to each task. Use refs for external work. Complete children first. Reopen closed tasks before editing.',
+  todo_read: 'Use {} to list all task IDs, titles, status and version. Use id for one task, its selfRef and sources. Use ref alone for a linked source. Add section "all" to id or ref for full details.',
+  todo_update: 'Up to 100 ordered atomic changes. Use id from todo_read({}). Set per-task goal and dependsOn IDs. refs replaces direct external sources. Complete children first. Reopen before editing closed tasks.',
 }
 const info = { todo_read: '查看待办进度、关联来源和详情', todo_update: '批量更新任务、依赖和完成结果' }
 
@@ -174,10 +176,10 @@ function findings(reviews?: SourceReview[]) {
 function modelTask(item: TaskSummary, showResults: boolean) {
   const { ref, refs, participants, warnings, detail, evidence, report } = item
   return {
-    ...taskRow(item), ref,
+    ...taskRow(item), selfRef: ref,
     detail: detail && { counts: detail.counts },
-    refs: refs?.map(({ ref, id, title, goal, globalGoal, counts, constraintsCount, changedSections, offline, error }) => ({
-      ref, id, title, goal, globalGoal, changedSections, offline: offline || undefined, error,
+    sources: refs?.map(({ ref, indirect, id, title, goal, globalGoal, counts, constraintsCount, changedSections, offline, error }) => ({
+      ref, indirect, id, title, goal, globalGoal, changedSections, offline: offline || undefined, error,
       counts: counts && Object.values(counts).some(Boolean) ? counts : undefined,
       constraintsCount: constraintsCount || undefined,
     })),
@@ -203,11 +205,33 @@ function modelRead(result: ReadSummary, showResults: boolean) {
     progress: progress && { total: progress.total, completed: progress.completed },
     items: items?.map(task => ({ ...taskRow(task), warningCount: task.warnings?.length || undefined })),
     item: item && modelTask(item, showResults),
-    ref, detailText, detailError,
+    ref, source: result.sourceInfo, detailText, detailError,
     history: history?.map(({ listId, source, title, total, completed, archivedAt }) => ({
       listId, title: source === 'manual' && title === '待办清单' ? undefined : title, total, completed, archivedAt,
     })),
   })
+}
+
+function recover(error: unknown): never {
+  if (!(error instanceof Error)) throw error
+  const message = error.message
+  let tip = ''
+  if (/Unlinked ref|Work reference|work ref|detail verification failed/i.test(message))
+    tip = 'Use todo_read({id:"..."}) for linked sources[].ref. A selfRef requires its own id.'
+  else if (/Detail requires id|Unknown section/.test(message))
+    tip = 'Use todo_read({}) for IDs, then todo_read({id:"...", section:"all"}) or pass a linked ref.'
+  else if (/Missing version|Stale version/.test(message))
+    tip = 'Recheck todo_read({}) and submit the current version alongside changes.'
+  else if (/Item not found|detail item/i.test(message))
+    tip = 'Use todo_read({id:"...", section:"all"}) to check the itemId and section.'
+  else if (/No (active )?list/i.test(message))
+    tip = 'Add a task or use todo_read({includeHistory:true}) to find a list to restore.'
+  else if (/Unknown task|Missing task id|Invalid task id|Unknown parent|Unknown dependency|Task id exists/.test(message))
+    tip = 'Use todo_read({}) for current task IDs and titles.'
+  else if (/^Change /.test(message))
+    tip = 'No changes saved. Check todo_read({}) and retry the corrected batch.'
+  if (tip) error.message += '\n' + tip
+  throw error
 }
 
 function failure(content: { type: string; text?: string }[]) {
@@ -223,11 +247,19 @@ export function registerTools(pi: ExtensionAPI): void {
     parameters: readParams,
     prepareArguments: prepareRead,
     async execute(_callId, args, _signal, _onUpdate, ctx) {
-      const options: ReadOptions = args.section === 'all' ? { ...args, section: undefined, detail: true } : args as ReadOptions
-      const details = readTodo(pi, ctx, options)
-      return { content: [{ type: 'text', text: modelRead(details, !!options.detail && !options.ref) }], details }
+      const listOnly = args.section === 'all' && args.id === undefined && args.ref === undefined
+      const options: ReadOptions = args.section === 'all'
+        ? { ...args, section: undefined, detail: !listOnly } : args as ReadOptions
+      try {
+        const details = readTodo(pi, ctx, options)
+        if (listOnly) details.message = (details.message ? details.message + '. ' : '') +
+          'List only. For details use todo_read({id:"...", section:"all"}) with an ID from items.'
+        return { content: [{ type: 'text', text: modelRead(details, !!options.detail && !options.ref) }], details }
+      } catch (error) {
+        recover(error)
+      }
     },
-    renderCall: (args) => new Text('读取待办 ' + safeText(args?.id), 0, 0),
+    renderCall: (args) => new Text('读取待办 ' + safeText(args?.id ?? args?.ref), 0, 0),
     renderResult({ details, content }, _, _theme, ctx) {
       return ctx?.isError || !details ? failure(content) : new Text(renderReadText(details as ReadSummary), 0, 0)
     },
@@ -254,16 +286,29 @@ export function registerTools(pi: ExtensionAPI): void {
             const last = groups.lastIndexOf(Number(n) - 1)
             return first < 0 ? s : 'Change ' + (first + 1) + (last > first ? '-' + (last + 1) : '') + ' '
           })
-        throw error
+        recover(error)
       }
       // Report the submitted operations in order. The UI shows logical changes.
+      let patchIndex = 0
       const applied = source.changes.map((entry, i) => {
-        const { warning, ...row } = details.applied[groups[i]]
-        if (isDetail(entry)) return { op: entry.op, id: entry.id, itemId: entry.itemId }
+        const { warning, detailItemIds, ...row } = details.applied[groups[i]]
+        if (groups[i] !== groups[i - 1]) patchIndex = 0
+        if (isDetail(entry)) return {
+          op: entry.op, id: row.id, title: row.title, section: entry.section,
+          itemId: detailItemIds?.[patchIndex++], to: entry.to,
+        }
         return row
       })
       const { ok, version, warnings, counts, total } = details
-      return { content: [{ type: 'text', text: JSON.stringify({ ok, version, applied, warnings, counts, total }) }], details }
+      // Keep every operation identifiable, even for batches with very long goals or dependency lists.
+      const compact = JSON.stringify(applied).length > 12000
+      const rows = compact ? applied.map(row => {
+        if ('itemId' in row) return row
+        const { goal, parentId, dependsOn, refs, reason, ...summary } = row
+        return summary
+      }) : applied
+      const receipt = { ok, version, applied: rows, compact: compact || undefined, warnings, counts, total }
+      return { content: [{ type: 'text', text: JSON.stringify(receipt) }], details }
     },
     renderCall: () => new Text('更新待办', 0, 0),
     renderResult({ details, content }, _, _theme, ctx) {

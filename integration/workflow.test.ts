@@ -288,7 +288,9 @@ test('Plan phase note is independent of optional tools and permissions', async (
   assert.match(running.content, /Approved plan started/)
   const index = JSON.parse(running.content.split('\n')[1])
   const approved = JSON.parse((await a.tool('plan_read')).content[0].text)
+  assert.match(index.next, /omitted.*plan_read.*"plan"/)
   assert.deepEqual(index, {
+    next: index.next,
     planId: approved.planId,
     revision: approved.revision,
     goal: sample.goal,

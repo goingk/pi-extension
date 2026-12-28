@@ -258,6 +258,7 @@ export function makeDetail(
   input: DetailInput,
   refs: Record<string, string> = {},
   old?: DetailIndex,
+  preserveOmitted = false,
 ): DetailIndex {
   if (
     !input ||
@@ -266,7 +267,9 @@ export function makeDetail(
     Object.keys(input).some((k) => !sections.includes(k as Section))
   )
     throw new Error('Invalid detail section')
-  const d = empty()
+  const d = preserveOmitted && old ? readDocument(ctx, old) : empty()
+  // Release all replaced IDs before allocating new ones. Untouched entries keep their IDs and refs.
+  for (const k of sections) if (input[k] !== undefined) d[k] = []
   for (const k of sections) {
     if (input[k] !== undefined && !Array.isArray(input[k])) throw new Error('Expected an array of section items')
     for (const v of input[k] ?? []) d[k].push(resolveItem(d, k, v, refs))

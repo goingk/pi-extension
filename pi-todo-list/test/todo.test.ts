@@ -107,8 +107,9 @@ test('归档后新增同名任务，完成回执只提示原清单的来源', ()
   ] })
   assert.ok(result.applied[0].warning?.includes('Changed ' + a))
   assert.ok(result.warnings?.includes('Changed ' + a + ' summary'))
-  assert.ok(!JSON.stringify(result).includes(b))
-  assert.doesNotMatch(JSON.stringify(result), /completion|旧任务|补充原测试/)
+  assert.ok(!JSON.stringify(result.applied[0]).includes(b))
+  assert.deepEqual(result.applied.map(row => row.title), ['旧任务', undefined, '新任务'])
+  assert.doesNotMatch(JSON.stringify(result), /completion|补充原测试/)
   assert.equal(readTodo(pi, ctx, { id: 'T' }).item!.refs![0].ref, b)
 })
 
@@ -1017,7 +1018,7 @@ test('工具参数按操作校验，旧状态调用兼容，中文简介可卸�
   assert.equal(check(prepared.changes), true)
   const result = await write.execute('w', prepared, undefined, undefined, ctx)
   assert.equal(result.details.counts.pending, 1)
-  assert.doesNotMatch(result.content[0].text, /[一-龥]/)
+  assert.match(result.content[0].text, /用户标题/)
   const output = await read.execute('r', { id: 'X', detail: true }, undefined, undefined, ctx)
   const all = read.prepareArguments({ id: 'X', detail: true })
   assert.deepEqual(all, { id: 'X', section: 'all' })
@@ -1027,7 +1028,10 @@ test('工具参数按操作校验，旧状态调用兼容，中文简介可卸�
   assert.deepEqual(only, { id: 'X', section: 'acceptance' })
   assert.doesNotMatch((await read.execute('only', only, undefined, undefined, ctx)).content[0].text, /原样/)
   assert.deepEqual(read.prepareArguments({ detail: false }), {})
-  await assert.rejects(read.execute('invalid', { section: 'all' }, undefined, undefined, ctx), /requires id/)
+  const list = await read.execute('list', { section: 'all' }, undefined, undefined, ctx)
+  assert.match(list.content[0].text, /List only/)
+  assert.doesNotMatch(list.content[0].text, /原样/)
+  await assert.rejects(read.execute('invalid', { section: 'constraints' }, undefined, undefined, ctx), /todo_read/)
   assert.match(output.content[0].text, /用户标题/)
   assert.match(output.content[0].text, /原样/)
   assert.doesNotMatch(output.content[0].text, /待办|必须遵守|任务详情/)
@@ -1109,4 +1113,111 @@ test('平铺详情操作与清单更新共享原子批次和变更上限', async
   assert.equal(changed.details.version, before.version + 2)
   const d = ensureTodo(pi, ctx).active!.tasks[0].detail!
   assert.deepEqual(readDocument(ctx, d).constraints, [{ id: 'A1', text: 'Double check' }])
+})
+
+test('按 ref 只读当前分支活动清单的来源，区分直接、间接和自身，不给共享来源绑定任务', async () => {
+  const { pi, ctx, sm } = makeHost()
+  const tools: any[] = []
+  pi.on = () => {}
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const [tool] = tools
+  const read = async (args: object) => {
+    const result = await tool.execute('read', args, undefined, undefined, ctx)
+    return JSON.parse(result.content[0].text)
+  }
+  const group = 'external:shared'
+  const root = workRef(group, 'R')
+  const child = workRef(group, 'C')
+  const unlinked = workRef(group, 'U')
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'T', title: '无关联' }] })
+  const branch = sm.getLeafId()!
+  publishGroup(pi, ctx, group, [
+    { id: 'R', title: '直接来源', refs: [child], revision: 1 },
+    { id: 'C', title: '共享来源', goal: '来源目标', globalGoal: '全局目标', revision: 1, constraints: ['全局限制'],
+      detail: makeDetail(ctx, { constraints: ['来源限制'], acceptance: ['来源验收'] }) },
+    { id: 'U', title: '未关联', revision: 1 },
+  ])
+  const added = applyChanges(pi, ctx, { version, changes: [
+    { op: 'add', id: 'A', title: '任务甲', refs: [root], detail: { constraints: ['本地限制'] } },
+    { op: 'add', id: 'B', title: '任务乙', refs: [root, child] },
+  ] })
+  const { item } = await read({ id: 'A' })
+  assert.equal(item.ref, undefined)
+  assert.equal(item.refs, undefined)
+  assert.match(item.selfRef, /^work:/)
+  assert.deepEqual(item.sources.map((row: any) => [row.ref, row.indirect]), [[root, undefined], [child, true]])
+  assert.equal((await read({ id: 'B' })).item.sources[1].indirect, undefined)
+  const source = await read({ ref: child, section: 'all' })
+  assert.equal(source.item, undefined)
+  assert.equal(source.source.globalGoal, '全局目标')
+  assert.equal(source.source.goal, '来源目标')
+  assert.match(source.detailText, /全局限制[\s\S]*来源限制[\s\S]*来源验收/)
+  assert.doesNotMatch(JSON.stringify(source), /任务甲|任务乙|本地限制/)
+  const part = readTodo(pi, ctx, { ref: child, section: 'constraints' })
+  assert.equal(part.title, undefined)
+  assert.equal(part.goal, undefined)
+  assert.equal(part.constraintsCount, undefined)
+  assert.match(renderReadText(part), /全局限制[\s\S]*来源限制/)
+  assert.doesNotMatch(renderReadText(part), /当前没有待办清单|独立任务/)
+  assert.doesNotMatch(part.detailText!, /来源验收/)
+  assert.equal((await read({ id: 'A', ref: child })).detailText, source.detailText)
+  assert.match((await read({ id: 'A', ref: item.selfRef })).detailText, /本地限制/)
+  for (const args of [{ id: 'T', ref: child }, { ref: unlinked }, { ref: item.selfRef }, { id: 'B', ref: item.selfRef }])
+    await assert.rejects(read(args), /Unlinked ref[\s\S]*sources/)
+  const removed = applyChanges(pi, ctx, { version: added.version, changes: [{ op: 'remove', id: 'B' }] })
+  assert.equal((await read({ ref: child })).detailText, source.detailText)
+  applyChanges(pi, ctx, { version: removed.version, changes: [
+    { op: 'archive' }, { op: 'add', id: 'A', title: '另一清单' },
+  ] })
+  await assert.rejects(read({ ref: root }), /Unlinked ref/)
+  await assert.rejects(read({ ref: child }), /Unlinked ref/)
+  sm.branch(branch)
+  await assert.rejects(read({ ref: child }), /Unlinked ref/)
+  assert.throws(() => resolveWork(ctx, child), /outside this branch/)
+})
+
+test('回执按执行顺序保留改名、目标、详情条目和被删除的同编号对象', async () => {
+  const { pi, ctx } = makeHost()
+  const tools: any[] = []
+  pi.on = () => {}
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const [, tool] = tools
+  const changes = [
+    { op: 'add', id: 'T', title: '原任务', goal: '原目标' },
+    { op: 'update', id: 'T', title: '  新标题 ', goal: ' 修订\n目标 ' },
+    { op: 'add_detail', id: 'T', section: 'constraints', text: '不回显正文' },
+    { op: 'move_detail', id: 'T', section: 'constraints', itemId: 'C1', to: 'suggestions' },
+    { op: 'remove_detail', id: 'T', section: 'suggestions', itemId: 'C1' },
+    { op: 'add_detail', id: 'T', section: 'constraints', text: '新增正文' },
+    { op: 'update', id: 'T', goal: '' },
+    { op: 'remove', id: 'T' },
+    { op: 'add', id: 'T', title: '复用编号' },
+  ]
+  const output = await tool.execute('write', { version: 0, changes }, undefined, undefined, ctx)
+  const { applied } = JSON.parse(output.content[0].text)
+  assert.deepEqual(applied.map((x: any) => x.title), ['原任务', ...Array(7).fill('新标题'), '复用编号'])
+  assert.deepEqual(applied.slice(2, 6).map((x: any) => x.itemId), ['C1', 'C1', 'C1', 'C2'])
+  assert.equal(applied[0].goal, '原目标')
+  assert.equal(applied[1].goal, '修订 目标')
+  assert.equal(applied[3].to, 'suggestions')
+  assert.equal(applied[6].goal, '')
+  assert.doesNotMatch(output.content[0].text, /正文|detailItemIds/)
+})
+
+test('超长回执精简重复的目标，保留所有任务和实际写入的完整目标', async () => {
+  const { pi, ctx } = makeHost()
+  const tools: any[] = []
+  pi.on = () => {}
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const goal = '长'.repeat(1500)
+  const changes = Array.from({ length: 10 }, (_, i) => ({ op: 'add', id: 'T' + i, title: '清单项' + i, goal }))
+  const output = await tools[1].execute('write', { changes }, undefined, undefined, ctx)
+  const result = JSON.parse(output.content[0].text)
+  assert.equal(result.compact, true)
+  assert.deepEqual(result.applied.map((r: any) => [r.id, r.title]), changes.map(r => [r.id, r.title]))
+  assert.ok(result.applied.every((r: any) => r.goal === undefined))
+  assert.equal(readTodo(pi, ctx, { id: 'T9' }).item?.goal, goal)
 })

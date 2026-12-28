@@ -130,7 +130,7 @@ test('plan_read investigation requires both a host builtin and planning permissi
     }
     const access = permissions(pi)
     attachTools(pi, () => ({ status: 'planning' }), () => {}, access)
-    const invoke = (view) => read('probe', { view, pattern: 'marker' }, undefined, undefined, ctx)
+    const invoke = (view) => read('probe', view === 'ls' ? { view } : { view, pattern: 'marker' }, undefined, undefined, ctx)
     const blocked = (view) => call({ toolName: 'plan_read', input: { view } }, ctx)?.block === true
     for (const value of [undefined, true, false]) {
       const tools = Object.fromEntries(views.map((name) => [name, value]))

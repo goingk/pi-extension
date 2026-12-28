@@ -1,10 +1,11 @@
-import { Type as T } from 'typebox'
+import { Type as T, type Static, type TSchema } from 'typebox'
+import { Check, Errors } from 'typebox/value'
 import type { ExtensionAPI, ExtensionContext, ToolLoadout } from '@earendil-works/pi-coding-agent'
 import { createGrepTool, createLsTool, createFindTool } from '@earendil-works/pi-coding-agent'
 import { Text } from '@earendil-works/pi-tui'
 import { sanitizeText } from './ui-text.ts'
 import { errorZh } from './zh.ts'
-import { readModelDetail, readDetail, type Section, plain } from './common/storage.ts'
+import { readModelDetail, readDetail, readDocument, sections, type Section, plain } from './common/storage.ts'
 import {
   type Plan,
   type Submission,
@@ -14,6 +15,7 @@ import {
   chapterDecisions,
   markdownBody,
   affectedSections,
+  checkFields,
 } from './model.ts'
 
 import type { Permissions } from './permissions.ts'
@@ -26,14 +28,14 @@ const opt = T.Optional,
 const item = { id: opt(s({ minLength: 1 })), text: opt(s()), ref: opt(s()) }
 const items = () => opt(T.Array(T.Union([s(), T.Object(item)])))
 const section = s({ enum: ['constraints', 'suggestions', 'acceptance'] })
+const categories = { constraints: items(), suggestions: items(), acceptance: items() }
 const edits = T.Object({
   id,
   remove: opt(T.Boolean()),
   title: opt(s()),
   goal: opt(s()),
   dependsOn: opt(T.Array(id)),
-  baseHash: opt(s()),
-  details: opt(T.Object({ constraints: items(), suggestions: items(), acceptance: items() })),
+  ...categories,
   detailPatch: opt(T.Array(T.Object({
     ...item,
     op: s({ enum: ['add', 'replace', 'remove', 'move'] }),
@@ -50,7 +52,7 @@ const params = T.Object({
   constraints: opt(lines()),
   acceptance: opt(lines()),
   open: opt(lines()),
-  tasks: opt(T.Array(edits, { description: 'New tasks need id and title. Use details or detailPatch. ref names a decision.' })),
+  tasks: opt(T.Array(edits, { description: 'New: id and title. Replace named lists or use detailPatch. ref names a decision.' })),
   decisions: opt(T.Array(T.Object({
     id,
     text: opt(s({ maxLength: 4000 })),
@@ -65,13 +67,82 @@ const params = T.Object({
 const readParams = T.Object({
   view: opt(s({ enum: ['index', 'plan', 'task', 'section', 'decision', 'ls', 'grep', 'find'] })),
   id: opt(id),
-  taskId: opt(id),
   section: opt(section),
   path: opt(s({ description: 'Investigation root. Defaults to cwd.' })),
   pattern: opt(s({ description: 'Required glob for find or regex for grep.' })),
 })
+// Pi may coerce strings to booleans and numbers to strings before execute.
+// Validate the request first, keeping legacy inputs out of the published schema.
+const acceptedSubmit = T.Object({
+  ...params.properties,
+  tasks: opt(T.Array(T.Object({ ...edits.properties, baseHash: opt(s()), details: opt(T.Object(categories)) }))),
+})
+const acceptedRead = T.Object({ ...readParams.properties, taskId: opt(id) })
+function checked<S extends TSchema>(schema: S, args: unknown): Static<S> {
+  if (!Check(schema, args)) {
+    const [issue] = Errors(schema, args)
+    throw Error('Invalid argument ' + issue.instancePath + ' ' + issue.message)
+  }
+  return args
+}
+const prepareSubmit = (args: unknown) => checked(acceptedSubmit, args)
+const prepareRead = (args: unknown) => checked(acceptedRead, args)
 export const writable = (p?: Plan) => p?.status === 'planning' || p?.status === 'ready'
 export const locked = (p?: Plan) => !!p && ['planning', 'ready', 'handoff', 'saved'].includes(p.status)
+
+const preview = (line: string) => line.length <= 144 ? line : line.slice(0, 143).replace(/[\uD800-\uDBFF]$/, '') + '…'
+function receipt(ctx: ExtensionContext, before: Plan, after: Plan, input: Submission) {
+  const changes: string[] = []
+  let omitted = 0
+  const add = (line: string) => {
+    if (changes.length >= 8) omitted++
+    else changes.push(preview(line))
+  }
+  const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b)
+  for (const { id } of input.decisions ?? []) {
+    const old = before.decisions.find(d => d.id === id)
+    const next = after.decisions.find(d => d.id === id)
+    if (differs(old, next)) add(next ? id + ': ' + next.text : 'Removed decision ' + id)
+  }
+  for (const key of ['acceptance', 'constraints', 'open'] as const) {
+    if (!differs(before[key], after[key])) continue
+    const added = after[key].filter(v => !before[key].includes(v))
+    add(key + ' (' + after[key].length + ')' + (added.length ? ': ' + added.join(' | ') : ''))
+  }
+  for (const { id } of input.tasks ?? []) {
+    const old = before.tasks.find(t => t.id === id)
+    const next = after.tasks.find(t => t.id === id)
+    if (!differs(old, next)) continue
+    if (!next) add('Removed task ' + id)
+    else if (!old) {
+      const counts = next.detail?.counts
+      const summary = counts && sections.filter(k => counts[k]).map(k => k + ' ' + counts[k]).join(', ')
+      add('Added task ' + id + ': ' + next.title + (summary ? ' (' + summary + ')' : ''))
+    } else {
+      if (old.title !== next.title) add(id + ' title: ' + next.title)
+      if (old.goal !== next.goal) add(id + ' goal: ' + (next.goal || '(cleared)'))
+      if (differs(old.dependsOn, next.dependsOn)) add(id + ' dependsOn: ' + (next.dependsOn.join(', ') || '(none)'))
+      if (next.detail && old.detail?.hash !== next.detail.hash) {
+        // A full replacement can repair an unreadable snapshot. It need not load the previous document.
+        let prev
+        try { prev = old.detail && readDocument(ctx, old.detail) }
+        catch { add('Replaced details for ' + id); continue }
+        const doc = readDocument(ctx, next.detail)
+        for (const key of sections) {
+          const prior = prev?.[key] ?? []
+          if (!differs(prior, doc[key])) continue
+          const changed = doc[key].filter(v => differs(prior.find(x => x.id === v.id), v))
+          add(id + ' ' + key + ' (' + doc[key].length + ')' +
+            (changed.length ? ': ' + changed.map(v => v.id + ' ' + v.text).join(' | ') : ''))
+        }
+      }
+    }
+  }
+  for (const key of ['title', 'goal', 'body', 'sections'] as const)
+    if (input[key] !== undefined && differs(before[key], after[key])) add('Updated ' + key)
+  return { changes, ...(omitted ? { omitted } : {}) }
+}
+
 function result(value: unknown, uiText: string) {
   return {
     content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value) }],
@@ -144,20 +215,25 @@ export function attachTools(
     description:
       'Save key decisions promptly. Keep draft for further discussion if requested. Otherwise proactively submit ready for review ' +
       'with title, goal, Markdown body or sections and no open questions. Tasks and acceptance optional. ' +
-      'Use latest baseDraft for edits, required for existing details. Merge by id, remove to delete. Body and unkeyed arrays replace.',
+      'Use latest baseDraft for edits, required for existing details. Merge by id, remove to delete. Body and unkeyed arrays replace. Omit unrelated fields.',
     renderCall: (args) => new Text(args.status === 'ready' ? '提交方案审阅' : '更新规划草案', 0, 0),
     renderResult,
     parameters: params,
+    prepareArguments: prepareSubmit,
     async execute(_id, raw, signal, _update, ctx) {
       if (signal?.aborted) throw Error('Cancelled')
       const p = current(ctx)
       if (!p) throw Error('No active plan')
-      const next = submit(ctx, p, raw as Submission)
+      const input = prepareSubmit(raw) as Submission
+      const next = submit(ctx, p, input)
+      const confirmation = receipt(ctx, p, next, input)
       put(ctx, next)
       const affected = affectedSections(p, next)
       const summary = next.status === 'ready' ? '方案已送审，请打开 /plan review 审阅' : '草案已更新'
       return result({
-        affectedSections: affected,
+        ...confirmation,
+        affectedSections: affected.slice(0, 8).map(ch => ({ ...ch, reason: preview(ch.reason) })),
+        ...(affected.length > 8 ? { omittedSections: affected.length - 8 } : {}),
         status: next.status,
         baseDraft: next.draftId,
         revision: next.revision,
@@ -165,7 +241,7 @@ export function attachTools(
         tasks: next.tasks.length,
         message: next.status === 'ready' ? 'Awaiting user review via /plan review.' : 'Draft saved.',
       }, [summary, '任务 ' + next.tasks.length + ' · 未决 ' + next.open.length,
-        ...affected.map((ch) => ch.id + ' 引用的决策已变更')].join('\n'))
+        ...affected.slice(0, 8).map((ch) => ch.id + ' 引用的决策已变更')].join('\n'))
     },
   })
   pi.registerTool({
@@ -174,14 +250,20 @@ export function attachTools(
     label: '查阅方案',
     exposure: 'model-only',
     description:
-      'Read index (default, with baseDraft), full plan, section/decision by id or task by taskId (optional section). ls/grep/find views require planning permission.',
+      'Read index (default), plan, or section/decision/task by id. Task accepts section. ls/grep/find require planning permission.',
     renderCall: () => new Text('查阅方案', 0, 0),
     renderResult,
     parameters: readParams,
+    prepareArguments: prepareRead,
     async execute(callId, args, signal, _onUpdate, ctx) {
       const p = current(ctx)
+      const legacy = prepareRead(args).taskId
       const view = args.view ?? 'index'
       if (!p || p.status === 'archived') throw Error('No active plan')
+      const fields = view === 'task' ? ['id', 'taskId', 'section'] :
+        view === 'section' || view === 'decision' ? ['id'] :
+        view === 'ls' ? ['path'] : view === 'grep' || view === 'find' ? ['path', 'pattern'] : []
+      checkFields(args, ['view', ...fields], 'plan_read ' + view)
       if (view === 'section') {
         const ch = chapters(p).find((entry) => entry.id === args.id)
         if (!ch) throw Error('Section not found')
@@ -195,11 +277,17 @@ export function attachTools(
         return result({ ...d, baseDraft: p.draftId }, '决策 ' + d.id + ' · ' + d.text + (d.source ? '\n来源 ' + d.source : ''))
       }
       if (view === 'task') {
-        const t = p.tasks.find((t) => t.id === args.taskId)
+        if (args.section !== undefined && !sections.includes(args.section as Section)) throw Error('Unknown detail section')
+        if (legacy !== undefined && args.id !== undefined && legacy !== args.id) throw Error('Conflicting id and taskId')
+        const t = p.tasks.find((t) => t.id === (args.id ?? legacy))
         if (!t) throw Error('Task details unavailable')
-        if (!t.detail) return result({ id: t.id, title: t.title, goal: t.goal, dependsOn: t.dependsOn }, '无详细条目')
         const section = args.section as Section
-        return result(readModelDetail(ctx, t.detail, section), readDetail(ctx, t.detail, section))
+        return result({
+          id: t.id, title: t.title, baseDraft: p.draftId,
+          ...(t.goal && { goal: t.goal }),
+          ...(t.dependsOn.length && { dependsOn: t.dependsOn }),
+          detailText: t.detail ? readModelDetail(ctx, t.detail, section) : '',
+        }, t.detail ? readDetail(ctx, t.detail, section) : '无详细条目')
       }
       if (view === 'plan' || view === 'index') {
         const index = indexOfPlan(p)

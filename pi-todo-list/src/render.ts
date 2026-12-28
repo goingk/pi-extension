@@ -38,7 +38,7 @@ const ERRORS: Record<string, string> = {
   'Reopen parent first': '上级任务已完成或取消，请先处理上级任务',
   'Active or completed dependents': '仍有依赖它的任务处于执行或完成状态',
   'Unknown section': '未知详情分类',
-  'ref requires id': '读取引用需指定任务 id',
+  'Detail requires id or ref': '读取分类请指定任务 id 或关联来源 ref',
   'No list': '当前没有待办清单',
   'Unknown task': '任务不存在',
   'Unlinked ref': '未关联该工作引用',
@@ -108,7 +108,7 @@ function categories(value: string) {
 }
 
 export function errorZh(error: unknown): string {
-  const text = error instanceof Error ? error.message : String(error)
+  const text = (error instanceof Error ? error.message : String(error)).split('\n')[0]
   const at = text.match(/^Change (\d+(?:-\d+)?)(?: \(([^)]+)\))?: ([\s\S]*)$/)
   if (at) return '第 ' + at[1] + ' 项变更' + (at[2] ? '（' + safeText(at[2]) + '）' : '') + '，' + errorZh(at[3])
   if (text.startsWith('Invalid arguments: ')) return ERRORS['Invalid arguments']
@@ -337,7 +337,7 @@ function historyLine(h: NonNullable<ReadSummary['history']>[number]): string {
 }
 
 function workLines(task: NonNullable<ReadSummary['item']>) {
-  const lines = task.ref ? ['ref ' + task.ref] : []
+  const lines = task.ref ? ['自身引用 ' + task.ref] : []
   for (const source of task.refs ?? []) {
     const parts = [
       source.ref,
@@ -352,7 +352,7 @@ function workLines(task: NonNullable<ReadSummary['item']>) {
       source.constraintsCount ? '全局约束 ' + source.constraintsCount : '',
     ]
     lines.push(
-      '关联 ' +
+      (source.indirect ? '间接来源 ' : '直接来源 ') +
         parts
           .filter(Boolean)
           .map((part) => safeText(part, 200))
@@ -371,6 +371,10 @@ function workLines(task: NonNullable<ReadSummary['item']>) {
 
 export function renderReadText(result: ReadSummary): string {
   const out: string[] = []
+  if (result.sourceInfo) {
+    out.push('关联来源 ' + safeText(result.sourceInfo.title, 120))
+    return renderSource()
+  }
   if (!result.listId) {
     out.push(`当前没有待办清单（版本 v${result.version}）`)
     if (result.historyCount) out.push(`历史清单 ${result.historyCount} 份，可用 /todo history 查看或恢复`)
@@ -390,6 +394,13 @@ export function renderReadText(result: ReadSummary): string {
     out.push(
       `进度 ${progressBar(p.total ? Math.round((p.completed / p.total) * 100) : 0)} ${p.completed}/${p.total} · 执行中 ${p.in_progress} · 待办 ${p.pending} · 阻塞 ${p.blocked} · 取消 ${p.cancelled}`,
     )
+  }
+  function renderSource() {
+    const start = result.workBodyStart ?? 0
+    const raw = result.workText ?? ''
+    const global = result.workHeaderZh ?? raw.slice(0, start)
+    const text = global + detailZh(raw.slice(start))
+    return [...out, '—— ' + result.ref + ' ——', text].join('\n')
   }
   if (result.item) {
     const t = result.item
@@ -430,12 +441,7 @@ export function renderReadText(result: ReadSummary): string {
       for (const [ref, version] of Object.entries(entry.versions ?? {}))
         out.push('已验证 ' + ref + ' ' + version)
     }
-    if (result.workText !== undefined) {
-      const start = result.workBodyStart ?? 0
-      const global = result.workHeaderZh ?? result.workText.slice(0, start)
-      const text = global + detailZh(result.workText.slice(start))
-      return [...out, '—— ' + result.ref + ' ——', text].join('\n')
-    }
+    if (result.workText !== undefined) return renderSource()
     if (t.detailError) out.push(`详情读取失败：${errorZh(t.detailError)}`)
     if (result.detailText !== undefined) out.push('', '—— 本地详情正文 ——', detailZh(result.detailText))
     else if (t.detail && !result.detailText)
@@ -443,6 +449,7 @@ export function renderReadText(result: ReadSummary): string {
     return out.join('\n')
   }
   if (result.items) {
+    if (result.message) out.push('仅返回清单。用任务 id 和 section: "all" 读取单项详情。')
     if (result.items.some((t) => t.detail))
       out.push('详情数量按 [必须遵守/实现建议/验收细节] 排列。用 todo_read(id, section) 读取单项分类。')
     const entries = treeEntries(result.items as unknown as Task[], { fold: false })

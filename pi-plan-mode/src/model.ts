@@ -11,6 +11,7 @@ import {
   validId,
   plain,
   labels,
+  sections,
   changedSections,
   readDocument,
 } from './common/storage.ts'
@@ -35,7 +36,7 @@ export type Plan = Approved & {
   previous?: string
   handoff?: string
 }
-export type Edit = {
+export type Edit = DetailInput & {
   id: string
   remove?: boolean
   title?: string
@@ -278,8 +279,51 @@ function compare(ctx: Ctx, prev: Plan, p: Plan) {
     if (!p.tasks.some((x) => x.id === t.id)) result.push('移除 ' + t.id + ' ' + t.title)
   return result
 }
+export function checkFields(value: object, allowed: readonly string[], label: string) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid ' + label)
+  for (const key of Object.keys(value))
+    if (!allowed.includes(key)) throw Error('Unexpected field in ' + label + ': ' + key)
+  if ('remove' in value && value.remove !== undefined && typeof value.remove !== 'boolean')
+    throw Error('Invalid remove flag')
+}
+
+function validateSubmission(args: Submission) {
+  checkFields(args, ['status', 'baseDraft', 'title', 'goal', 'body', 'sections', 'constraints', 'acceptance', 'open', 'tasks', 'decisions'], 'plan_submit')
+  if (args.status !== undefined && !['draft', 'ready'].includes(args.status)) throw Error('Invalid status')
+  for (const name of ['tasks', 'sections', 'decisions'] as const)
+    if (args[name] !== undefined && !Array.isArray(args[name])) throw Error('Expected array: ' + name)
+  for (const d of args.decisions ?? [])
+    checkFields(d, d?.remove ? ['id', 'remove'] : ['id', 'remove', 'text', 'ref', 'source'], 'decision')
+  for (const ch of args.sections ?? [])
+    checkFields(ch, ch?.remove ? ['id', 'remove'] : ['id', 'remove', 'title', 'body', 'refs'], 'section')
+  for (const t of args.tasks ?? []) {
+    checkFields(t, t?.remove ? ['id', 'remove', 'baseHash'] :
+      ['id', 'remove', 'baseHash', 'title', 'goal', 'dependsOn', 'details', 'detailPatch', ...sections], 'task')
+    const flat = sections.some(key => t[key] !== undefined)
+    if (flat && t.details !== undefined) throw Error('Cannot mix details with task constraints, suggestions or acceptance')
+    if ((flat || t.details !== undefined) && t.detailPatch !== undefined) throw Error('Use either details or detailPatch')
+    if (t.details !== undefined) checkFields(t.details, sections, 'details')
+    for (const key of sections) {
+      const values = (t.details ?? t)[key]
+      if (values === undefined) continue
+      if (!Array.isArray(values)) throw Error('Expected an array of section items')
+      for (const v of values) if (typeof v !== 'string') checkFields(v, ['id', 'text', 'ref'], 'detail item')
+    }
+    if (t.detailPatch === undefined) continue
+    if (!Array.isArray(t.detailPatch) || !t.detailPatch.length) throw Error('Expected non-empty detailPatch')
+    for (const patch of t.detailPatch) {
+      if (!['move', 'remove', 'add', 'replace'].includes(patch?.op)) throw Error('Unsupported operation')
+      const extra = patch.op === 'move' ? ['to'] : patch.op === 'remove' ? [] : ['ref', 'text']
+      checkFields(patch, ['op', 'section', 'id', ...extra], 'detailPatch')
+      if (patch.op !== 'add' && !validId(patch.id)) throw Error('Invalid or duplicate item ID')
+      if (patch.op === 'move' && (!patch.to || patch.to === patch.section)) throw Error('Invalid move target')
+    }
+  }
+}
+
 export function submit(ctx: Ctx, original: Plan, args: Submission): Plan {
   if (!['planning', 'ready'].includes(original.status)) throw Error('User must start planning or revision first')
+  validateSubmission(args)
   if (args.baseDraft !== undefined && args.baseDraft !== original.draftId)
     throw Error('Stale draft. Read again')
   const p = structuredClone(original)
@@ -316,15 +360,16 @@ export function submit(ctx: Ctx, original: Plan, args: Submission): Plan {
     if (change.title !== undefined) task.title = line(change.title)
     if (change.goal !== undefined) task.goal = line(change.goal, 1600)
     if (change.dependsOn !== undefined) task.dependsOn = [...new Set(strings(change.dependsOn, 300))]
-    if (change.details && change.detailPatch) throw Error('Use either details or detailPatch')
+    const flat = sections.filter(k => change[k] !== undefined)
+    const details = flat.length ? Object.fromEntries(flat.map(k => [k, change[k]])) : change.details
     if (
       task.detail &&
-      (change.details || change.detailPatch) &&
+      (details || change.detailPatch) &&
       !change.baseHash &&
       args.baseDraft !== original.draftId
     )
       throw Error('Existing details require current baseDraft or baseHash')
-    if (change.details) task.detail = makeDetail(ctx, change.details, refs, task.detail)
+    if (details) task.detail = makeDetail(ctx, details, refs, task.detail, flat.length > 0)
     if (change.detailPatch) {
       if (!task.detail) throw Error('Create details before patching')
       task.detail = patchDetail(ctx, task.detail, change.detailPatch, refs)

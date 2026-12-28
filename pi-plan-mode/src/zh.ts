@@ -47,7 +47,12 @@ const errors = new Map([
   ['Use either details or detailPatch', '详情替换与增量修改不能同时提交'],
   ['Existing details require current baseDraft or baseHash', '更新已有详情请提供当前 baseDraft 或 baseHash'],
   ['Stale details. Read again', '详情已更新，请重新读取'],
-  ['Create details before patching', '新任务先用 details 创建条目'],
+  ['Create details before patching', '请先为任务填写约束、建议或验收条目'],
+  ['Cannot mix details with task constraints, suggestions or acceptance', '旧版 details 不能与任务的约束、建议或验收字段混用'],
+  ['Invalid move target', '请指定不同的目标分类'],
+  ['Invalid remove flag', 'remove 只能为布尔值'],
+  ['Expected non-empty detailPatch', '详情修改列表不能为空'],
+  ['Conflicting id and taskId', 'id 与旧版 taskId 不一致'],
   ['Skill access denied', '规划期间未允许读取该技能'],
   ['Remove glob or narrow the search to exclude disabled skills', '搜索范围含已禁用的技能，请去掉 glob 或缩小搜索目录'],
   ['Narrow the search to exclude disabled skills', '无法排除已禁用的技能，请缩小搜索目录'],
@@ -63,6 +68,7 @@ const errors = new Map([
 ])
 
 export function errorZh(message: string) {
+  if (message.startsWith('Unexpected field in ')) return '当前操作不支持此字段：' + message.slice(message.lastIndexOf(': ') + 2)
   const limit = /^Expected non-empty text of at most (\d+) characters$/.exec(message)
   if (limit) return '文字不能为空，最多 ' + limit[1] + ' 个字符'
   if (message.startsWith('Detail file missing. Restore ')) return '详情文件缺失，请恢复 ' + message.split(' ').at(-1)

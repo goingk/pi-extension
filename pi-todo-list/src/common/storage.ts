@@ -349,6 +349,7 @@ export function patchDetail(
   reserved = new Set<string>(),
   // A staged file with identical content must not mask a missing original.
   allowStaged = true,
+  itemIds?: string[],
 ): DetailIndex {
   const d = old ? readDocument(ctx, old, allowStaged) : empty()
   for (const item of all(d)) reserved.add(item.id)
@@ -356,11 +357,14 @@ export function patchDetail(
     const k = p.section
     if (!sections.includes(k)) throw new Error('Invalid section')
     if (p.op === 'add') {
-      d[k].push(resolveItem(reserved, k, p, refs))
+      const added = resolveItem(reserved, k, p, refs)
+      d[k].push(added)
+      itemIds?.push(added.id)
       continue
     }
     const idx = d[k].findIndex((i) => i.id === p.id)
     if (idx < 0) throw new Error('Item not found in this section: ' + k + '/' + (p.id ?? ''))
+    itemIds?.push(d[k][idx].id)
     if (p.op === 'replace') d[k][idx] = resolveItem(reserved, k, p, refs, p.id)
     else if (p.op === 'remove') d[k].splice(idx, 1)
     else if (p.op === 'move' && p.to && sections.includes(p.to)) d[p.to].push(...d[k].splice(idx, 1))

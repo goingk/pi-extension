@@ -390,9 +390,9 @@ test('English declarations and phase facts, Chinese result and permission displa
   assert.match(saved.content[0].text, /review/)
   assert.match(display(saved), /已送审/)
   const task = await tools.plan_read.execute('x', { view: 'task', taskId: 'T1' }, undefined, undefined, ctx)
-  assert.match(task.content[0].text, /^# Task details[\s\S]*## Acceptance[\s\S]*并发 10/)
+  assert.match(JSON.parse(task.content[0].text).detailText, /^# Task details[\s\S]*## Acceptance[\s\S]*并发 10/)
   const section = await tools.plan_read.execute('x', { view: 'task', taskId: 'T1', section: 'suggestions' }, undefined, undefined, ctx)
-  assert.match(section.content[0].text, /## Suggestions[\s\S]*复用\n  已有方法/)
+  assert.match(JSON.parse(section.content[0].text).detailText, /## Suggestions[\s\S]*复用\n  已有方法/)
   assert.doesNotMatch(section.content[0].text, /## Acceptance/)
   assert.match(display(section), /实现建议/)
   assert.match(display({ content: [{ type: 'text', text: 'Invalid or duplicate item ID' }] }, true), /条目编号无效或重复/)
@@ -404,6 +404,10 @@ test('English declarations and phase facts, Chinese result and permission displa
   await command('implement')
   const running = fire('before_agent_start').message.content
   assert.match(running, /Approved plan started.*reapproval/)
+  const handoff = JSON.parse(running.split('\n')[1])
+  assert.equal(handoff.body, undefined)
+  assert.match(handoff.next, /Body and decisions omitted.*plan_read.*plan.*when relevant/)
+  assert.doesNotMatch(handoff.next, /pause|before implementing/)
   assert.doesNotMatch(running, /并发|增加接口|兄弟标记/)
   assert.equal(JSON.parse(running.split('\n')[1]).goal, plan.goal)
 })
@@ -522,8 +526,8 @@ test('decision whitespace survives storage, transitive references and whitespace
   assert.notEqual(next.tasks[1].detail.hash, first.tasks[1].detail.hash)
   assert.equal(readDocument(ctx, next.tasks[1].detail).constraints[0].text, updated)
   assert.equal(readDocument(ctx, first.tasks[1].detail).constraints[0].text, text)
-  await assert.rejects(reload.run('plan_submit', { decisions: [{ id: 'D1', text: ' \n\t' }] }), /empty/)
-  await assert.rejects(reload.run('plan_submit', { decisions: [{ id: 'D1', text: 'x'.repeat(4001) }] }), /4000/)
+  await assert.rejects(reload.run('plan_submit', { status: 'draft', decisions: [{ id: 'D1', text: ' \n\t' }] }), /empty/)
+  await assert.rejects(reload.run('plan_submit', { status: 'draft', decisions: [{ id: 'D1', text: 'x'.repeat(4001) }] }), /4000/)
 })
 
 test('legacy placeholder is hidden until explicitly named without rewriting the stored title', async () => {
@@ -559,6 +563,116 @@ test('legacy placeholder is hidden until explicitly named without rewriting the 
 })
 
 const shortPlan = { status: 'ready', title: '说明', goal: '明确入口', body: '在首页标注入口。' }
+
+test('flat edits replace only supplied lists, retain live refs and return usable task context', async () => {
+  const { command, run, tools, ctx } = runtime()
+  await command('start')
+  const taskKeys = tools.plan_submit.parameters.properties.tasks.items.properties
+  assert.ok(taskKeys.constraints && taskKeys.suggestions && taskKeys.acceptance)
+  assert.ok(!taskKeys.details && !taskKeys.baseHash && !tools.plan_read.parameters.properties.taskId)
+  const saved = await run('plan_submit', {
+    ...shortPlan, decisions: [{ id: 'D1', text: '旧约束' }],
+    tasks: [
+      { id: 'A', title: '父项' },
+      { id: 'B', title: '目标', goal: '核验', dependsOn: ['A'],
+        constraints: [{ id: 'C9', ref: 'D1' }], suggestions: ['保留建议'], acceptance: ['旧验收'] },
+    ],
+  })
+  const target = { view: 'task', id: 'B' }
+  const task = await run('plan_read', target)
+  assert.equal(task.baseDraft, saved.baseDraft)
+  assert.equal(task.title, '目标')
+  assert.equal(task.goal, '核验')
+  assert.deepEqual(task.dependsOn, ['A'])
+  assert.deepEqual(await run('plan_read', { view: 'task', taskId: 'B' }), task)
+  const updated = await run('plan_submit', {
+    status: 'ready', baseDraft: task.baseDraft,
+    decisions: [{ id: 'D1', text: '新约束' }], tasks: [{ id: 'B', acceptance: ['新验收'] }],
+  })
+  assert.match(updated.changes.join(' '), /D1: 新约束.*B acceptance.*新验收/)
+  const next = await run('plan_read', target)
+  assert.equal(next.baseDraft, updated.baseDraft)
+  assert.match(next.detailText, /C9.*D1.*新约束[\s\S]*保留建议[\s\S]*新验收/)
+  assert.doesNotMatch(next.detailText, /旧验收/)
+  const patch = { id: 'B', detailPatch: [{ op: 'add', section: 'acceptance', text: '追加验收' }] }
+  const patched = await run('plan_submit', { status: 'ready', baseDraft: next.baseDraft, tasks: [patch] })
+  assert.match(patched.changes.join(' '), /B acceptance.*A2 追加验收/)
+  assert.doesNotMatch(patched.changes.join(' '), /新验收|保留建议/)
+  const baseHash = loadState(ctx, PLAN).tasks[1].detail.hash
+  await run('plan_submit', { status: 'ready', tasks: [{ id: 'B', baseHash, details: { acceptance: ['完整替换'] } }] })
+  assert.doesNotMatch((await run('plan_read', target)).detailText, /追加验收|保留建议/)
+  const changed = await run('plan_submit', { status: 'ready', tasks: [{ id: 'B', goal: '核对移动端', dependsOn: [] }] })
+  assert.deepEqual(changed.changes, ['B goal: 核对移动端', 'B dependsOn: (none)'])
+})
+
+test('unknown fields and incompatible edits are rejected before changing the plan', async () => {
+  const { command, run, sm } = runtime()
+  await command('start')
+  const { baseDraft } = await run('plan_submit', plan)
+  const leaf = sm.getLeafId()
+  const task = fields => ({ tasks: [{ id: 'T1', ...fields }] })
+  for (const bad of [
+    { goals: ['错'] }, { sections: [{ id: 'S1', text: '错' }] },
+    { decisions: [{ id: 'D1', remove: true, text: '错' }] },
+    task({ detail: {} }), task({ remove: true, title: '丢失' }),
+    task({ constraints: [{ text: 'x', typo: 'y' }] }),
+    task({ details: { checks: [] } }), task({ details: {}, acceptance: [] }),
+    task({ suggestions: [], detailPatch: [{ op: 'add', section: 'acceptance', text: 'x' }] }),
+    task({ detailPatch: [{ op: 'remove', section: 'acceptance', id: 'A1', text: '错' }] }),
+    task({ detailPatch: [{ op: 'add', section: 'acceptance', to: 'constraints', text: '错' }] }),
+  ]) await assert.rejects(run('plan_submit', { status: 'ready', baseDraft, ...bad }), /Unexpected field|Cannot mix|either/)
+  for (const bad of [
+    { view: 'task', id: 'T1', taskId: 'T3' }, { view: 'plan', id: 'T1' },
+    { view: 'task', id: 'T1', category: 'acceptance' }, { view: 'ls', pattern: 'ignored' },
+  ]) await assert.rejects(run('plan_read', bad), /Unexpected field|Conflicting/)
+  assert.equal(sm.getLeafId(), leaf)
+  assert.equal((await run('plan_read')).baseDraft, baseDraft)
+})
+
+test('raw arguments reject coercion before Pi validation and on direct execution', async () => {
+  const { command, tools, run, sm } = runtime()
+  await command('start')
+  const { baseDraft } = await run('plan_submit', plan)
+  const leaf = sm.getLeafId()
+  for (const change of [
+    { remove: 'true' }, { remove: 1 }, { remove: null }, { acceptance: [1, false, null] },
+    { details: { constraints: [false] } }, { suggestions: [{ text: 7 }] }, { baseHash: 45 },
+    { dependsOn: 'T1' }, { detailPatch: [{ op: 'add', section: 'acceptance', text: null }] },
+  ]) {
+    const input = { status: 'ready', baseDraft, tasks: [{ id: 'T4', ...change }] }
+    assert.throws(() => tools.plan_submit.prepareArguments(input), /Invalid argument/)
+    await assert.rejects(run('plan_submit', input), /Invalid argument/)
+  }
+  const badRead = { view: 'task', taskId: 3 }
+  assert.throws(() => tools.plan_read.prepareArguments(badRead), /Invalid argument/)
+  await assert.rejects(run('plan_read', badRead), /Invalid argument/)
+  assert.equal(sm.getLeafId(), leaf)
+  assert.deepEqual(tools.plan_submit.prepareArguments(plan), plan)
+  assert.equal((await run('plan_read')).baseDraft, baseDraft)
+})
+
+test('submission confirmations bound changes and affected chapters without clipping stored decisions', async () => {
+  const { command, run } = runtime()
+  await command('start')
+  const ids = Array.from({ length: 10 }, (_, i) => i + 1)
+  const first = await run('plan_submit', {
+    status: 'ready', title: '收据测试', goal: '只确认本次编辑',
+    decisions: ids.map(i => ({ id: 'D' + i, text: '原文' })),
+    sections: ids.map(i => ({ id: 'S' + i, refs: ['D' + i] })),
+  })
+  const text = '新'.repeat(4000)
+  const receipt = await run('plan_submit', {
+    status: 'ready', baseDraft: first.baseDraft, decisions: ids.map(i => ({ id: 'D' + i, text })),
+  })
+  assert.equal(receipt.changes.length, 8)
+  assert.equal(receipt.omitted, 2)
+  assert.ok(receipt.changes.every(line => line.length <= 144))
+  assert.equal(receipt.affectedSections.length, 8)
+  assert.equal(receipt.omittedSections, 2)
+  assert.equal((await run('plan_read', { view: 'decision', id: 'D10' })).text, text)
+  const unchanged = await run('plan_submit', { status: 'ready', baseDraft: receipt.baseDraft, decisions: [{ id: 'D1', text }] })
+  assert.deepEqual(unchanged.changes, [])
+})
 
 test('Markdown alone can reach approval and launch without placeholder tasks or acceptance', async () => {
   const { command, run, fire, changes, ctx, tools } = runtime()

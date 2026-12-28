@@ -33,7 +33,7 @@ Pi 会记录本地路径，请保留所选目录。更新时在仓库中运行 `
 
 - 用 `/plan start` 进入规划。方案有标题、目标、正文且无未决问题即可送审，工作项和验收条件按需填写。用 `/plan review` 审阅，`/plan approve` 批准，`/plan implement` 在原会话实施，或 `/plan fresh` 在新会话实施。批准和启动都不会创建或改写待办。
 - 在 `/plan settings` 中逐项选择规划阶段的工具和技能。例如，启用 `ask_user_question` 可使用问卷，启用 `list_agents`、`spawn_agent`、`wait_agent` 可委派调查。工具开关不限制角色，委派只读调查时应选择具备相应权限的角色。切换工具和技能可能改变模型请求前缀。
-- 需要跟踪进度时，用 `todo_update` 创建待办。可将 `plan_read` 返回的已批准工作项的 `ref` 放入 `refs`。来源变化只提示，由主智能体决定是否复查。用 `complete` 完成任务，可附 `evidence` 记录结果。
+- 需要跟踪进度时，用 `todo_update` 创建待办。可将 `plan_read` 返回的已批准工作项的 `ref` 放入 `refs`。用 `todo_read({})` 查看清单，按本地 `id` 读取单项的 `selfRef` 和 `sources`。用 `todo_read({ref})` 读取当前清单已关联的来源原文。来源变化只提示，由主智能体决定是否复查。用 `complete` 完成任务，可附 `evidence` 记录结果。
 - 委派使用 `spawn_agent`。可以只传 `role` 和 `task`，也可以传入工作项或待办的 `refs`。多个子智能体可关联同一项。委派默认只提供摘要、全局要求和分类索引，子智能体按权限读取所需详情。自动通知和 `wait_agent` 每份报告最多返回 4000 个字符，完整报告可用 `list_agents({id, run})` 查阅。
 
 工作索引随会话分支保存，详情文件保存在 Pi 用户目录下的 `task-details/`。停用某个插件后，其他插件仍可读取该分支已发布且可校验的引用。迁移时请同时保留 `sessions/`、`task-details/` 和角色配置 `subagents/`。若多个插件共用 Git 来源，卸载单项时只移除该子目录的登记，删除共享源码会影响所有引用它的插件。

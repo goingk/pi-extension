@@ -1,4 +1,4 @@
-import { describeWork, listSnapshot, refEditor, taskRef } from './links.ts'
+import { describeWork, hasSource, listSnapshot, refEditor, taskRef } from './links.ts'
 import { publishGroups, readWork, resolveWork } from './work-refs.ts'
 import { randomUUID } from 'node:crypto'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
@@ -559,7 +559,7 @@ function taskSummary(
 export function readTodo(pi: ExtensionAPI, ctx: TodoCtx, opts: ReadOptions = {}): ReadSummary {
   const state = ensureTodo(pi, ctx)
   if (opts.section !== undefined && !sections.includes(opts.section)) throw Error('Unknown section')
-  if (opts.ref !== undefined && !opts.id) throw Error('ref requires id')
+  if (opts.section && opts.ref === undefined && opts.id === undefined) throw Error('Detail requires id or ref')
   const wantDetail = opts.ref === undefined && (!!opts.detail || !!opts.section)
   const base: ReadSummary = {
     version: state.version,
@@ -569,7 +569,7 @@ export function readTodo(pi: ExtensionAPI, ctx: TodoCtx, opts: ReadOptions = {})
     ...(opts.includeHistory ? { history: historySummaries(state) } : {}),
   }
   const list = state.active
-  if (!list && opts.ref !== undefined) throw Error('No list')
+  if (!list && (opts.ref !== undefined || opts.id !== undefined)) throw Error('No list')
   if (!list) return { ...base, message: 'No list' }
   const summarize = (task: Task) => {
     const summary = taskSummary(ctx, task, wantDetail, wantDetail)
@@ -600,26 +600,38 @@ export function readTodo(pi: ExtensionAPI, ctx: TodoCtx, opts: ReadOptions = {})
       return { error: 'Invalid detail' }
     }
   }
-  if (opts.id !== undefined) {
-    const task = list.tasks.find((t) => t.id === opts.id)
-    if (!task) throw Error('Unknown task: ' + String(opts.id))
+  const task = opts.id === undefined ? undefined : requireTask(list, opts.id)
+  if (opts.ref !== undefined) {
+    const ref = opts.ref
+    const self = task && taskRef(list, task) === ref
+    if (!self && (list.tasks.some(t => taskRef(list, t) === ref) ||
+        !hasSource(ctx, task ? [task] : list.tasks, ref)))
+      throw Error('Unlinked ref')
+    const out: ReadSummary = task ? { ...meta } : { ...base }
+    if (task) {
+      out.item = summarize(task)
+      out.warnings = out.item.warnings
+    }
+    const source = resolveWork(ctx, opts.ref)
+    if (!task) {
+      const { id, title, goal, globalGoal } = source
+      out.sourceInfo = { id, title, goal, globalGoal }
+    }
+    const global = !opts.section || opts.section === 'constraints' ? (source.constraints ?? []) : []
+    out.ref = opts.ref
+    const body = withoutSnapshotNotice(readWork(ctx, opts.ref, opts.section))
+    out.workText = [...global, body].join('\n')
+    const count = source.acceptanceCount ?? 0
+    out.workHeaderZh = global.map((s, i) =>
+      (i >= global.length - count ? s.replace(/^Global acceptance: /, '全局验收：') : s) + '\n').join('')
+    out.workBodyStart = out.workText.length - body.length
+    out.detailText = out.workText
+    return out
+  }
+  if (task) {
     const item = summarize(task)
     const out: ReadSummary = { ...meta, item }
     if (item.warnings) out.warnings = item.warnings
-    if (opts.ref !== undefined) {
-      if (opts.ref !== item.ref && !item.refs?.some((r) => r.ref === opts.ref))
-        throw Error('Unlinked ref')
-      const source = resolveWork(ctx, opts.ref)
-      const global = !opts.section || opts.section === 'constraints' ? (source.constraints ?? []) : []
-      out.ref = opts.ref
-      const body = withoutSnapshotNotice(readWork(ctx, opts.ref, opts.section))
-      out.workText = [...global, body].join('\n')
-      const count = source.acceptanceCount ?? 0
-      out.workHeaderZh = global.map((s, i) =>
-        (i >= global.length - count ? s.replace(/^Global acceptance: /, '全局验收：') : s) + '\n').join('')
-      out.workBodyStart = out.workText.length - body.length
-      out.detailText = out.workText
-    }
     if (wantDetail) {
       if (task.detail) {
         const d = getDetail(task)
@@ -796,6 +808,18 @@ export function applyChanges(pi: ExtensionAPI, ctx: TodoCtx, input: UpdateInput)
   }
 }
 
+// Snapshot each step before another change can rename, remove or reuse the ID.
+function receipt(task: Task, change: TaskChange) {
+  return {
+    id: task.id, title: task.title,
+    ...(change.goal !== undefined && { goal: task.goal ?? '' }),
+    ...(change.parentId !== undefined && { parentId: task.parentId ?? null }),
+    ...(change.dependsOn !== undefined && { dependsOn: task.dependsOn }),
+    ...(change.refs !== undefined && { refs: task.refs ?? [] }),
+    ...(change.reason !== undefined && { reason: task.blockReason }),
+  }
+}
+
 function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, position: { index: number }) {
   // Stable across archive/restore, which clones task objects.
   const detailIds = new Map<string, Set<string>>()
@@ -873,7 +897,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       }
       list.tasks.push(task)
       validateGraph(list.tasks)
-      applied.push({ op: 'add', id, status: task.status, result: 'added' })
+      applied.push({ op: 'add', ...receipt(task, change), status: task.status, result: 'added' })
       changed = true
       continue
     }
@@ -956,11 +980,12 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
           touched = true
         }
       }
+      const detailItemIds: string[] = []
       if (change.detailPatch !== undefined) {
         validatePatches(change.detailPatch)
         const key = taskRef(list, task)
         const reserved = detailIds.get(key) ?? new Set<string>()
-        const next = patchDetail(ctx, task.detail, change.detailPatch, {}, reserved, detailIds.has(key))
+        const next = patchDetail(ctx, task.detail, change.detailPatch, {}, reserved, detailIds.has(key), detailItemIds)
         detailIds.set(key, reserved)
         if (next.hash !== task.detail?.hash) {
           task.detail = next
@@ -986,7 +1011,8 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       }
       applied.push({
         op: 'update',
-        id: task.id,
+        ...receipt(task, change),
+        ...(detailItemIds.length && { detailItemIds }),
         status: task.status,
         result: touched ? 'updated' : 'unchanged',
       })
@@ -1001,7 +1027,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       if (dependents.length)
         throw Error('Dependent tasks: ' + dependents.map((t) => t.id).join(', '))
       list.tasks = list.tasks.filter((t) => t.id !== task.id)
-      applied.push({ op: 'remove', id: task.id, result: 'removed' })
+      applied.push({ op: 'remove', ...receipt(task, change), result: 'removed' })
       changed = true
       continue
     }
@@ -1009,37 +1035,37 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
     if (op === 'complete') {
       const did = completeOnTask(ctx, state, task, change, versionProvided, detailIds)
       // Later operations can switch lists or reuse this display id.
-      applied.push({ op, id: task.id, status: task.status, completion: { list, task: { ...task } } })
+      applied.push({ op, ...receipt(task, change), status: task.status, completion: { list, task: { ...task } } })
       changed ||= did
       continue
     }
     if (op === 'start') {
       const did = startOnTask(state, task)
-      applied.push({ op, id: task.id, status: task.status })
+      applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
     }
     if (op === 'block') {
       const did = blockOnTask(task, change.reason)
-      applied.push({ op, id: task.id, status: task.status })
+      applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
     }
     if (op === 'unblock') {
       const did = unblockOnTask(task)
-      applied.push({ op, id: task.id, status: task.status })
+      applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
     }
     if (op === 'cancel') {
       const did = cancelOnTask(state, task)
-      applied.push({ op, id: task.id, status: task.status })
+      applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
     }
     if (op === 'reopen') {
       const did = reopenOnTask(state, task)
-      applied.push({ op, id: task.id, status: task.status })
+      applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
     }
@@ -1053,7 +1079,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         task.revision = (task.revision ?? 0) + 1
         did = true
       } else if (['completed', 'cancelled'].includes(task.status)) did = reopenOnTask(state, task)
-      applied.push({ op, id: task.id, status: task.status })
+      applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
     }

@@ -234,7 +234,7 @@ test('real Pi filters tools and skills for planning without changing the normal 
   const names = () => getCurrentTools(requests.at(-1).context.messages).map((t) => t.name)
   const catalog = () => getCurrentSystemMessage(requests.at(-1).context.messages).sections.skills
   const original = session.getActiveToolNames()
-  assert.ok(original.includes('spawn_agent') && original.includes('write') && !original.includes('todo_read'))
+  assert.ok(original.includes('spawn_agent') && original.includes('write') && !original.includes('todo_list'))
   await session.prompt('/plan start')
   await session.prompt('/skill:deploy forbidden')
   assert.equal(requests.length, 0)
@@ -263,15 +263,15 @@ test('real Pi filters tools and skills for planning without changing the normal 
   assert.deepEqual(errors, [])
 })
 
-test('Pi invokes todo_update during planning and removes access on the next turn without locking /todo', async (t) => {
+test('Pi invokes todo_edit during planning and removes access on the next turn without locking /todo', async (t) => {
   const file = join(home, 'pi-plan-mode.json')
-  writeFileSync(file, JSON.stringify({ tools: { ask_user_question: false, todo_update: true } }))
+  writeFileSync(file, JSON.stringify({ tools: { ask_user_question: false, todo_edit: true } }))
   t.after(() => unlinkSync(file))
   const { runtime, requests, errors } = await createFixture([planMode, todo, questionnaire], (_, i) =>
     i === 0
-      ? tool('todo_update', { changes: [{ op: 'add', id: 'P1', title: '调查范围' }] })
+      ? tool('todo_edit', { changes: [{ op: 'add', id: 'P1', title: '调查范围' }] })
       : i === 2
-        ? tool('todo_read', {})
+        ? tool('todo_list', {})
         : answer,
   )
   const session = runtime.session
@@ -279,18 +279,18 @@ test('Pi invokes todo_update during planning and removes access on the next turn
   const names = (i) => getCurrentTools(requests[i].context.messages).map((t) => t.name)
   await session.prompt('/plan start')
   await session.prompt('记录待调查项')
-  assert.ok(names(0).includes('todo_update'))
+  assert.ok(names(0).includes('todo_edit'))
   assert.ok(!names(0).includes('todo_delegate') && !names(0).includes('ask_user_question'))
-  writeFileSync(file, JSON.stringify({ tools: { todo_read: true, ask_user_question: true } }))
+  writeFileSync(file, JSON.stringify({ tools: { todo_list: true, ask_user_question: true } }))
   await session.prompt('/todo add 用户手动添加')
   await session.prompt('检查清单')
   assert.ok(
-    names(2).includes('todo_read') &&
+    names(2).includes('todo_list') &&
       !names(2).includes('todo_delegate') &&
       names(2).includes('ask_user_question'),
   )
-  assert.ok(!names(2).includes('todo_update'))
-  const result = session.messages.find((m) => m.role === 'toolResult' && m.toolName === 'todo_read')
+  assert.ok(!names(2).includes('todo_edit'))
+  const result = session.messages.find((m) => m.role === 'toolResult' && m.toolName === 'todo_list')
   assert.equal(result.isError, false)
   const model = JSON.parse(result.content[0].text)
   assert.deepEqual(model.items.map((t) => t.title), ['调查范围', '用户手动添加'])
@@ -301,6 +301,208 @@ test('Pi invokes todo_update during planning and removes access on the next turn
     ['调查范围', '用户手动添加'],
   )
   assert.equal(loadState(session, PLAN).status, 'planning')
+  assert.deepEqual(errors, [])
+})
+
+test('Pi enforces separate Todo grants, strict arguments and atomic edits during planning', async (t) => {
+  const file = join(home, 'pi-plan-mode.json')
+  const steps = []
+  const { runtime, requests, errors } = await createFixture([planMode, todo], (_, i) => {
+    const next = steps.shift()
+    return next && { ...next, id: 'todo-' + i }
+  })
+  const session = runtime.session
+  t.after(() => {
+    session.dispose()
+    if (existsSync(file)) unlinkSync(file)
+  })
+  await session.prompt('/plan start')
+  async function turn(grant, calls, expected = [grant]) {
+    writeFileSync(file, JSON.stringify({ tools: { [grant]: true } }))
+    const first = requests.length
+    const start = session.messages.length
+    steps.push(...calls.map(([name, args]) => tool(name, args)))
+    await session.prompt('只授权 ' + grant)
+    for (const request of requests.slice(first)) {
+      const names = getCurrentTools(request.context.messages).map(t => t.name)
+      assert.deepEqual(names.filter(n => n.startsWith('todo_')), expected)
+    }
+    const results = session.messages.slice(start).filter(m => m.role === 'toolResult')
+    assert.equal(results.length, calls.length)
+    return results.map((result, i) => {
+      const [name, , rejected = false] = calls[i]
+      assert.equal(result.toolName, name)
+      assert.equal(!!result.isError, rejected, name + ' #' + i + ': ' + result.content[0].text)
+      return rejected ? undefined : JSON.parse(result.content[0].text)
+    })
+  }
+  const add = { op: 'add', id: 'A', title: '搜索过滤' }
+  await turn('todo_update', [
+    ['todo_update', { changes: [add] }, true],
+    ['todo_edit', { changes: [add] }, true],
+    ['todo_status', { id: 'A', status: 'completed' }, true],
+  ], [])
+  const [added] = await turn('todo_edit', [
+    ['todo_edit', { changes: [
+      add, { op: 'add', id: 'B', title: '独立记录' },
+    ] }],
+    ['todo_status', { id: 'A', status: 'in_progress' }, true],
+  ])
+  const [started] = await turn('todo_status', [
+    ['todo_status', { id: 'A', status: 'in_progress', version: added.version }],
+  ])
+  // A stale grant must not silently enable either of the new read tools.
+  await turn('todo_read', [
+    ['todo_list', {}, true],
+    ['todo_get', { id: 'A' }, true],
+  ], [])
+  const [one] = await turn('todo_get', [
+    ['todo_get', { id: 'A' }],
+    ['todo_get', {}, true],
+    ['todo_get', { id: '  ' }, true],
+    ['todo_get', { section: 'all' }, true],
+    ['todo_get', { detail: true }, true],
+    ['todo_get', { id: 'A', includeHistory: true }, true],
+    ['todo_list', {}, true],
+  ])
+  assert.equal(one.item.status, 'in_progress')
+  assert.doesNotMatch(JSON.stringify(one), /独立记录|"items"/)
+  const done = { id: 'A', status: 'completed', evidence: '过滤测试通过' }
+  const [blocked, completed] = await turn('todo_status', [
+    ['todo_status', { id: 'A', status: 'blocked', reason: '等待数据', version: started.version }],
+    ['todo_status', { changes: [{ id: 'A', status: 'pending' }, done, { id: 'B', status: 'cancelled' }] }],
+    ['todo_status', { id: 'A', status: 'pending', version: added.version }, true],
+    ['todo_status', { id: 'A', status: 'pending', title: '篡改' }, true],
+    ['todo_status', { changes: [{ id: 'B', status: 'pending', goal: '篡改' }] }, true],
+    ['todo_status', { changes: [{ id: 'B', status: 'pending' }, { id: 'missing', status: 'in_progress' }] }, true],
+    ['todo_status', { id: 'B', status: 'pending', evidence: '错误' }, true],
+    ['todo_status', { id: 'B', status: 'pending', reason: '错误' }, true],
+    ['todo_edit', { version: started.version + 2, changes: [{ op: 'remove', id: 'B' }] }, true],
+  ])
+  assert.equal(blocked.applied[0].status, 'blocked')
+  assert.deepEqual(completed.applied.map(row => row.status), ['pending', 'completed', 'cancelled'])
+  assert.equal(completed.applied[1].evidence, done.evidence)
+  const [, , before] = await turn('todo_list', [
+    ['todo_list', { id: 'A' }, true],
+    ['todo_list', { includeHistory: true }, true],
+    ['todo_list', {}],
+  ])
+  assert.deepEqual(before.items.map(row => [row.title, row.status]), [['搜索过滤', 'completed'], ['独立记录', 'cancelled']])
+  assert.equal(before.version, completed.version)
+  assert.equal(before.history, undefined)
+  const [reopened] = await turn('todo_status', [
+    ['todo_status', { id: 'A', status: 'pending', version: before.version }],
+  ])
+  const patch = { op: 'patch', id: 'A', title: '修订搜索' }
+  const denied = [
+    { ...patch, status: 'pending' },
+    { ...patch, op: 'update' },
+    { op: 'status', id: 'A', status: 'completed' },
+    ...['start', 'pending', 'complete', 'block', 'unblock', 'cancel', 'reopen'].map(op => ({ op, id: 'A' })),
+    { op: 'archive' }, { op: 'clear' }, { op: 'restore', listId: 'old' },
+  ]
+  const edit = (...changes) => ({ version: reopened.version, changes })
+  await turn('todo_edit', [
+    ...denied.map(row => ['todo_edit', edit(row), true]),
+    ['todo_edit', edit(patch, { op: 'complete', id: 'A' }), true],
+    ['todo_edit', edit(patch, { op: 'remove', id: 'missing' }), true],
+  ])
+  const [unchanged] = await turn('todo_get', [['todo_get', { id: 'A' }]])
+  assert.equal(unchanged.version, reopened.version)
+  assert.equal(unchanged.item.title, '搜索过滤')
+  assert.equal(unchanged.item.status, 'pending')
+  const item = { id: 'A', section: 'acceptance', itemId: 'A1' }
+  const edits = [
+    patch,
+    { op: 'add_detail', id: 'A', section: 'acceptance', text: '本地测试' },
+    { op: 'replace_detail', ...item, text: '离线测试' },
+    { op: 'move_detail', ...item, to: 'constraints' },
+    { op: 'remove_detail', ...item, section: 'constraints' },
+    { op: 'remove', id: 'B' },
+  ]
+  const [saved] = await turn('todo_edit', [['todo_edit', edit(...edits)]])
+  assert.equal(saved.version, reopened.version + 1)
+  assert.deepEqual(saved.applied.map(row => row.op), edits.map(row => row.op))
+  const [verified] = await turn('todo_status', [
+    ['todo_status', { ...done, evidence: '重新验证', version: saved.version }],
+  ])
+  assert.equal(verified.version, saved.version + 1)
+  const [after, legacy] = await turn('todo_get', [
+    ['todo_get', { id: 'A', section: 'all' }],
+    ['todo_get', { id: 'A', detail: true }],
+  ])
+  assert.deepEqual(legacy, after)
+  assert.equal(after.version, verified.version)
+  assert.equal(after.item.title, '修订搜索')
+  assert.equal(after.item.evidence.text, '重新验证')
+  assert.deepEqual(errors, [])
+})
+
+test('Todo conflict replies respect current grants and nested read denials without retrying writes', async t => {
+  const file = join(home, 'pi-plan-mode.json')
+  const steps = []
+  let denied = false
+  const gate = pi => pi.on('tool_call', event => {
+    if (denied && event.toolName === 'todo_get') return { block: true, reason: 'read denied' }
+  })
+  const { runtime, errors } = await createFixture([planMode, todo, gate], (_, i) => {
+    const next = steps.shift()
+    return next && { ...next, id: 'conflict-' + i }
+  })
+  const { session } = runtime
+  t.after(() => {
+    session.dispose()
+    if (existsSync(file)) unlinkSync(file)
+  })
+  const call = async (name, args, grant, rejected = false) => {
+    writeFileSync(file, JSON.stringify({ tools: Object.fromEntries(grant.map(n => [n, true])) }))
+    steps.push(tool(name, args))
+    const before = session.messages.length
+    await session.prompt('检查目标 ' + name)
+    const results = session.messages.slice(before).filter(m => m.role === 'toolResult')
+    assert.equal(results.length, 1)
+    assert.equal(!!results[0].isError, rejected, results[0].content[0].text)
+    return results[0]
+  }
+  const seed = await call('todo_edit', { changes: [
+    { op: 'add', id: 'A', title: '过滤', goal: '目标内容', detail: { acceptance: ['验收内容'] } },
+    { op: 'add', id: 'B', title: '无关记录' },
+  ] }, [])
+  const { version } = seed.details
+  const replace = { id: 'A', status: 'completed', evidence: '原有结果' }
+  const saved = await call('todo_status', replace, [])
+  await session.prompt('/plan start')
+  const staleEdit = { version, changes: [
+    { op: 'replace_detail', id: 'A', section: 'acceptance', itemId: 'A1', text: '覆盖' },
+  ] }
+  const staleStatus = { ...replace, version, evidence: '覆盖' }
+  for (const [name, args, match] of [['todo_edit', staleEdit, /验收内容/], ['todo_status', staleStatus, /原有结果/]]) {
+    for (const policy of ['hidden', 'allowed', 'hook-denied', 'hidden']) {
+      denied = policy === 'hook-denied'
+      const grants = policy === 'hidden' ? [name] : [name, 'todo_get']
+      const response = await call(name, args, grants, true)
+      const text = response.content[0].text
+      assert.match(text, /Stale version/)
+      assert.doesNotMatch(text, /无关记录|覆盖/)
+      if (policy === 'allowed') {
+        assert.match(text, match)
+        const data = JSON.parse(text.split('\n').at(-1))
+        assert.equal(data.version, saved.details.version)
+        assert.equal(data.current.id, 'A')
+        assert.equal(data.current.goal, '目标内容')
+      } else {
+        assert.doesNotMatch(text, /目标内容|验收内容|原有结果|selfRef|"current"/)
+        if (policy === 'hidden') assert.equal(response.nestedCalls?.calls?.length ?? 0, 0)
+      }
+    }
+  }
+  const other = await call('todo_edit', { version, changes: [
+    { op: 'patch', id: 'B', title: '独立修改' },
+  ] }, ['todo_edit'])
+  assert.equal(other.details.version, saved.details.version + 1)
+  const current = await call('todo_get', { id: 'A', section: 'all' }, ['todo_get'])
+  assert.match(current.content[0].text, /原有结果/)
+  assert.match(current.content[0].text, /验收内容/)
   assert.deepEqual(errors, [])
 })
 
@@ -418,7 +620,8 @@ test('actual Pi declarations track approval, implementation, archive and tree re
     const names = getCurrentTools(messages).map((t) => t.name)
     assert.deepEqual(names.filter((n) => n.startsWith('plan_')).sort(), expected)
     assert.equal(names.includes('write'), canWrite)
-    assert.equal(names.includes('todo_update'), canWrite)
+    assert.deepEqual(names.filter(n => n.startsWith('todo_')).sort(),
+      canWrite ? ['todo_edit', 'todo_get', 'todo_list', 'todo_status'] : [])
     assert.equal(names.includes('ask_user_question'), canWrite)
     return messages
   }
@@ -530,7 +733,7 @@ test('SDK settings show Chinese summaries alongside registered descriptions with
   }
   const { runtime, requests, errors } = await createFixture(
     [planMode, questionnaire, todo, subagents], () => answer,
-    [], [], undefined, ['todo_update', 'resume_agent'], { useDefaultPrompt: true, select },
+    [], [], undefined, ['todo_edit', 'resume_agent'], { useDefaultPrompt: true, select },
   )
   const session = runtime.session
   t.after(async () => {
@@ -543,9 +746,10 @@ test('SDK settings show Chinese summaries alongside registered descriptions with
   assert.deepEqual(choices, [])
   assert.equal(requests.length, 0)
   assert.deepEqual(session.getActiveToolNames(), active)
-  assert.ok(!rows.some((row) => /^(✓|·) (todo_update|resume_agent|plan_read|plan_submit) /.test(row)))
+  assert.ok(!rows.some((row) => /^(✓|·) (todo_edit|resume_agent|plan_read|plan_submit) /.test(row)))
   for (const [name, summary] of [
-    ['todo_read', /待办/], ['ask_user_question', /用户/], ['spawn_agent', /子任务/],
+    ['todo_list', /待办/], ['todo_get', /详情/], ['todo_status', /状态/],
+    ['ask_user_question', /用户/], ['spawn_agent', /子任务/],
   ]) {
     const tool = session.getAllTools().find((entry) => entry.name === name)
     const row = rows.find((text) => text.startsWith('· ' + name + '  ·  '))
@@ -583,7 +787,7 @@ test('default SDK prompt has only native snippets and rules with ordinary, parti
   const config = join(home, 'pi-plan-mode.json')
   const plugins = [planMode, todo, questionnaire, subagents]
   const extensionNames = [
-    'plan_read', 'plan_submit', 'todo_read', 'todo_update', 'ask_user_question',
+    'plan_read', 'plan_submit', 'todo_list', 'todo_get', 'todo_status', 'todo_edit', 'ask_user_question',
     'spawn_agent', 'list_agents', 'wait_agent', 'send_message', 'stop_agent', 'resume_agent',
   ]
   const ordinary = extensionNames.filter((name) => !name.startsWith('plan_'))
@@ -632,7 +836,7 @@ test('default SDK prompt has only native snippets and rules with ordinary, parti
   }
   const full = await open(plugins)
   await compare(full, ordinary)
-  const excluded = ['todo_update', 'stop_agent', 'resume_agent']
+  const excluded = ['todo_edit', 'stop_agent', 'resume_agent']
   const partial = await open(plugins, excluded)
   await compare(partial, ordinary.filter((name) => !excluded.includes(name)))
   await full.session.prompt('/plan start')
@@ -641,11 +845,11 @@ test('default SDK prompt has only native snippets and rules with ordinary, parti
   await readOnly.session.prompt('/plan start')
   await compare(readOnly, ['plan_read'])
   writeFileSync(config, JSON.stringify({ tools: {
-    todo_read: true, todo_update: true, ask_user_question: true, list_agents: true, stop_agent: true,
+    todo_list: true, todo_edit: true, ask_user_question: true, list_agents: true, stop_agent: true,
   } }))
   t.after(() => unlinkSync(config))
   await partial.session.prompt('/plan start')
-  await compare(partial, ['plan_read', 'plan_submit', 'todo_read', 'ask_user_question', 'list_agents'])
+  await compare(partial, ['plan_read', 'plan_submit', 'todo_list', 'ask_user_question', 'list_agents'])
   await partial.session.prompt('/plan exit')
   await compare(partial, ordinary.filter((name) => !excluded.includes(name)))
 })
@@ -723,14 +927,14 @@ test(
     const plan = loadState(session, PLAN)
     assert.equal(plan.status, 'running')
     const ref = workRef('plan:' + plan.planId, 'T1', plan.tasks[0].workId)
-    await invoke('todo_update', { changes: [{ op: 'add', id: 'W1', title: '独立委派测试', refs: [ref] }] })
-    const list = await execute('todo_read', {})
+    await invoke('todo_edit', { changes: [{ op: 'add', id: 'W1', title: '独立委派测试', refs: [ref] }] })
+    const list = await execute('todo_list', {})
     const item = list.details.items[0]
     const summary = JSON.parse(list.content[0].text).items[0]
     assert.equal(summary.id, 'W1')
     assert.equal(summary.title, '独立委派测试')
     assert.equal(summary.ref, undefined)
-    const task = JSON.parse((await execute('todo_read', { id: 'W1' })).content[0].text).item
+    const task = JSON.parse((await execute('todo_get', { id: 'W1' })).content[0].text).item
     assert.ok(item.ref)
     assert.equal(task.selfRef, item.ref)
     assert.equal(task.sources[0].ref, ref)
@@ -739,11 +943,11 @@ test(
     renameSync(local('pi-plan-mode'), join(home, 'disabled-plan'))
     await open()
     assert.ok(!session.extensionRunner.getCommand('plan'))
-    const response = await execute('todo_read', { id: 'W1', ref, section: 'constraints' })
+    const response = await execute('todo_get', { id: 'W1', ref, section: 'constraints' })
     const detail = response.details
     const model = JSON.parse(response.content[0].text)
     assert.equal(model.item.sources[0].offline, true)
-    const byRef = await execute('todo_read', { ref, section: 'constraints' })
+    const byRef = await execute('todo_get', { ref, section: 'constraints' })
     assert.equal(JSON.parse(byRef.content[0].text).detailText, model.detailText)
     assert.match(model.detailText, /## Constraints[\s\S]*独有标记1/)
     assert.doesNotMatch(model.detailText, /独有标记2|并发10|必须遵守/)
@@ -770,7 +974,7 @@ test(
       pi('install', name)
     }
     await open()
-    const restored = (await invoke('todo_read', { id: 'W1' })).item
+    const restored = (await invoke('todo_get', { id: 'W1' })).item
     assert.equal(restored.ref, item.ref)
     assert.equal(restored.refs[0].offline, false)
     assert.equal(restored.refs[0].version, item.refs[0].version)
@@ -782,7 +986,7 @@ test(
       decisions: [{ id: 'D1', text: '修订后要求' }],
     })
     await session.prompt('/plan approve')
-    const revised = await invoke('todo_read', { id: 'W1', ref, section: 'acceptance' })
+    const revised = await invoke('todo_get', { id: 'W1', ref, section: 'acceptance' })
     assert.match(revised.workText, /修订后要求/)
     assert.notEqual(revised.item.refs[0].version, restored.refs[0].version)
   },

@@ -16,14 +16,15 @@ function session() {
   registerTools(pi)
   const invoke = async (name: string, raw: unknown) => {
     const tool = tools.find(t => t.name === name)
-    const args = validateToolArguments(tool, { type: 'toolCall', id: 'call', name, arguments: tool.prepareArguments(raw) })
+    const args = validateToolArguments(tool, { type: 'toolCall', id: 'call', name, arguments: tool.prepareArguments ? tool.prepareArguments(raw) : raw })
     const result = await tool.execute('call', args, undefined, undefined, ctx)
     return JSON.parse(result.content[0].text)
   }
   return {
     apply: (input: Parameters<typeof applyChanges>[2]) => applyChanges(pi, ctx, input),
-    read: (id?: string) => invoke('todo_read', id ? { id } : {}),
-    submit: (changes: unknown[], version?: number) => invoke('todo_update', { changes, ...(version === undefined ? {} : { version }) }),
+    read: (id?: string) => invoke(id ? 'todo_get' : 'todo_list', id ? { id } : {}),
+    status: (input: object) => invoke('todo_status', input),
+    submit: (changes: unknown[], version?: number) => invoke('todo_edit', { changes, ...(version === undefined ? {} : { version }) }),
   }
 }
 
@@ -44,9 +45,9 @@ test('同名子项不自动继承，显式共享的相同目标可以并存', as
 test('更新可分别保留目标与清空目标，失败时两者均回滚', async () => {
   const { submit, read } = session()
   const { version } = await submit(['A','B'].map(id => ({ op: 'add', id, title: 'Check', goal: 'Keep ' + id })))
-  const changes = [{ op: 'update', id: 'A', title: 'Check  A' }, { op: 'update', id: 'B', title: 'Check  B', goal: '' }]
+  const changes = [{ op: 'patch', id: 'A', title: 'Check  A' }, { op: 'patch', id: 'B', title: 'Check  B', goal: '' }]
   const before = await read()
-  await assert.rejects(submit([...changes, { op: 'update', id: 'B', status: 'blocked' }], version), /Status mismatch/)
+  await assert.rejects(submit([...changes, { op: 'patch', id: 'B', status: 'blocked' }], version), /todo_status/)
   assert.deepEqual(await read(), before)
   await submit(changes, version)
   assert.equal((await read('A')).item.goal, 'Keep A')
@@ -59,14 +60,14 @@ test('新增和更新拒绝纯空白目标，整批保留原目标、版本和�
   const before = await read()
   const first = { op: 'add', id: 'B', title: 'Review' } as const
   for (const goal of [' ', '\t', '\r\n', '\u00a0\u2003\u2028\u3000', '\u0085']) {
-    for (const change of [{ op: 'update', id: 'A', goal }, { ...first, id: 'C', goal }]) {
+    for (const change of [{ op: 'patch', id: 'A', goal }, { ...first, id: 'C', goal }]) {
       await assert.rejects(submit([first, change], version), /Change 2 .*Invalid goal/)
       assert.deepEqual(await read(), before)
     }
   }
-  const invalid = { op: 'update', id: 'A', goal: null } as const
+  const invalid = { op: 'patch', id: 'A', goal: null } as const
   await assert.rejects(submit([first, invalid], version), /goal/)
-  assert.throws(() => apply({ version, changes: [first, invalid as any] }), /Invalid goal/)
+  assert.throws(() => apply({ version, changes: [first, { ...invalid, op: 'update' } as any] }), /Invalid goal/)
   assert.deepEqual(await read(), before)
 })
 
@@ -78,34 +79,34 @@ test('新增允许空串，显式清空只作用于指定任务', async () => {
     { op: 'add', id: 'B', parentId: 'P', title: 'Check', goal: '' },
   ])
   assert.equal((await read('B')).item.goal, undefined)
-  await submit([{ op: 'update', id: 'A', goal: '' }], version)
+  await submit([{ op: 'patch', id: 'A', goal: '' }], version)
   const next = await read()
   assert.equal(next.version, version + 1)
   assert.deepEqual(next.items.map((x: any) => [x.id, x.goal]), [['P', 'Shared'], ['A', undefined], ['B', undefined]])
 })
 
 test('标题、目标、阻塞原因保留内部空格，换行和制表符转换为单行', async () => {
-  const { submit, read } = session()
-  await submit([
+  const { submit, read, status } = session()
+  const { version } = await submit([
     { op: 'add', id: 'A', title: ' A  B\r\nC ', goal: 'D   E\tF' },
-    { op: 'block', id: 'A', reason: 'G  H\u2028I' },
   ])
+  await status({ id: 'A', status: 'blocked', reason: 'G  H\u2028I', version })
   const { item } = await read('A')
   assert.deepEqual([item.title, item.goal, item.blockReason], ['A  B C', 'D   E F', 'G  H I'])
 })
 
 test('进行中任务仅调整目标内部空格会更新版本，不强制复验', async () => {
-  const { submit, read } = session()
-  const { version } = await submit([
+  const { submit, read, status } = session()
+  const created = await submit([
     { op: 'add', id: 'A', title: 'Export', goal: 'A B' },
-    { op: 'start', id: 'A' },
   ])
-  await submit([{ op: 'update', id: 'A', goal: 'A  B' }], version)
+  const { version } = await status({ id: 'A', status: 'in_progress', version: created.version })
+  await submit([{ op: 'patch', id: 'A', goal: 'A  B' }], version)
   const next = await read('A')
   assert.equal(next.version, version + 1)
   assert.equal(next.item.goal, 'A  B')
   assert.equal(next.item.status, 'in_progress')
   assert.equal(next.item.reverify, undefined)
-  await submit([{ op: 'complete', id: 'A' }])
+  await status({ id: 'A', status: 'completed' })
   assert.equal((await read('A')).item.status, 'completed')
 })

@@ -22,7 +22,8 @@ export type Patch = {
   ref?: string
   to?: Section
 }
-export type DetailIndex = { revision: number; hash: string; counts: Record<Section, number>; refs: string[] }
+// Preserve the original publication fingerprint only when reusing an unchanged legacy index.
+export type DetailIndex = { revision?: number; hash: string; counts: Record<Section, number>; refs: string[] }
 export type TaskSpec = {
   id: string
   workId?: string
@@ -31,15 +32,6 @@ export type TaskSpec = {
   dependsOn: string[]
   parentId?: string
   detail?: DetailIndex
-}
-export type Approved = {
-  planId: string
-  approvalId: string
-  revision: number
-  title: string
-  goal: string
-  constraints: string[]
-  tasks: TaskSpec[]
 }
 export type Item = { id: string; text: string; ref?: string }
 export type Document = Record<Section, Item[]>
@@ -177,7 +169,7 @@ export function copyDetails(data: unknown, from: string, to: string) {
   const seen = new Set<string>()
   function walk(x: any) {
     if (!x || typeof x !== 'object') return
-    if (x.counts && x.revision && typeof x.hash === 'string' && Array.isArray(x.refs)) {
+    if (x.counts && typeof x.hash === 'string' && Array.isArray(x.refs)) {
       if (seen.has(x.hash)) return
       seen.add(x.hash)
       const dest = fileFor(to, x.hash)
@@ -232,16 +224,23 @@ function render(d: Document, section?: Section, english = false) {
 }
 // A raw file may be opened without the task index. Keep the header outside
 // all sections, so section reads and legacy work-reference ranges are unchanged.
-const notice = '<!-- Read-only todo snapshot. Use todo_read for the current version and todo_update for edits. Move items with move_detail to preserve their IDs. -->'
+const notice = '<!-- Read-only todo snapshot. Use todo_get for the current version and todo_edit for edits. Move items with move_detail to preserve their IDs. -->'
+const legacyNotices = [
+  '<!-- Read-only todo snapshot. Use todo_read for the current version and todo_update for edits. Move items with move_detail to preserve their IDs. -->',
+  '<!-- Read-only todo snapshot. Use todo_get for the current version and todo_update for edits. Move items with move_detail to preserve their IDs. -->',
+]
 // The notice is intended only for agents opening the raw Markdown file.
 export function withoutSnapshotNotice(text: string) {
   const heading = '# Task details\n'
-  const prefix = heading + notice + '\n'
-  return text.startsWith(prefix) ? heading + text.slice(prefix.length) : text
+  for (const header of [notice, ...legacyNotices]) {
+    const prefix = heading + header + '\n'
+    if (text.startsWith(prefix)) return heading + text.slice(prefix.length)
+  }
+  return text
 }
 
-function snapshot(body: string) {
-  const marked = body.replace('# Task details\n', '# Task details\n' + notice + '\n')
+function snapshot(body: string, header = notice) {
+  const marked = body.replace('# Task details\n', '# Task details\n' + header + '\n')
   return Buffer.byteLength(marked) <= 256 * 1024 ? marked : body
 }
 
@@ -264,7 +263,7 @@ export function readDocument(ctx: Ctx, index: DetailIndex, allowStaged = true): 
     if (match) d[section].push({ id: match[1], ...(match[2] ? { ref: match[2] } : {}), text: match[3] })
   }
   const body = render(d, undefined, english)
-  if (body !== raw && !(english && snapshot(body) === raw)) throw new Error('Invalid detail format')
+  if (body !== withoutSnapshotNotice(raw)) throw new Error('Invalid detail format')
   return d
 }
 export function readDetail(ctx: Ctx, index: DetailIndex, section?: Section): string {
@@ -273,17 +272,6 @@ export function readDetail(ctx: Ctx, index: DetailIndex, section?: Section): str
 export function readModelDetail(ctx: Ctx, index: DetailIndex, section?: Section): string {
   return render(readDocument(ctx, index), section, true)
 }
-export function changedSections(ctx: Ctx, before?: DetailIndex, after?: DetailIndex) {
-  if (before?.hash === after?.hash) return []
-  try {
-    const oldDoc = before ? readDocument(ctx, before) : empty()
-    const newDoc = after ? readDocument(ctx, after) : empty()
-    return sections.filter((k) => JSON.stringify(oldDoc[k]) !== JSON.stringify(newDoc[k]))
-  } catch {
-    // When a historical file is lost no category can safely be marked unchanged.
-    return [...sections]
-  }
-}
 function commit(ctx: Ctx, d: Document, old?: DetailIndex): DetailIndex {
   const list = all(d),
     body = render(d, undefined, true),
@@ -291,14 +279,17 @@ function commit(ctx: Ctx, d: Document, old?: DetailIndex): DetailIndex {
   if (list.length > 300 || Buffer.byteLength(raw) > 256 * 1024)
     throw new Error('Task details exceed 300 items or 256 KiB')
   const hash = digest(raw)
-  if (old && (old.hash === hash || old.hash === digest(body) || old.hash === digest(render(d)))) return old
+  if (old && (
+    old.hash === hash || old.hash === digest(body) ||
+    legacyNotices.some((header) => old.hash === digest(snapshot(body, header))) ||
+    old.hash === digest(render(d))
+  )) return old
   const dir = storeDir(ctx.sessionManager.getSessionId())
   const filename = hash + '.md'
   if (staged) staged.set(join(dir, filename), { dir, filename, value: raw })
   else publish(dir, filename, raw)
   const counts = Object.fromEntries(sections.map((k) => [k, d[k].length])) as Record<Section, number>
   return {
-    revision: (old?.revision ?? 0) + 1,
     hash,
     counts,
     refs: [...new Set(list.flatMap((i) => (i.ref ? [i.ref] : [])))],

@@ -13,7 +13,7 @@ import todo from '../pi-todo-list/src/index.ts'
 import questionnaire from '../pi-questionnaire/src/index.ts'
 
 const read = async (a, opts = {}) => {
-  const result = await a.tool('todo_read', opts)
+  const result = await a.tool(opts.id || opts.ref ? 'todo_get' : 'todo_list', opts)
   const model = JSON.parse(result.content[0].text)
   const { details } = result
   assert.equal(model.version, details.version)
@@ -33,24 +33,31 @@ const read = async (a, opts = {}) => {
   if (details.item) {
     assert.equal(model.item.selfRef, details.item.ref)
     assert.deepEqual(summary(model.item), summary(details.item))
-    const sources = rows => rows?.map(({ ref, changedSections }) => [ref, changedSections])
+    const sources = rows => rows?.map(({ ref, changed }) => [ref, changed])
     assert.deepEqual(sources(model.item.sources), sources(details.item.refs))
-    for (const source of model.item.sources ?? []) assert.equal(source.version, undefined)
+    for (const source of model.item.sources ?? []) {
+      assert.equal(source.version, undefined)
+      assert.equal(source.changedSections, undefined)
+      if (source.changed) assert.ok(!model.item.warnings?.includes('Changed ' + source.ref))
+    }
     assert.equal(model.item.detail?.file, undefined)
     assert.equal(model.item.detail?.hash, undefined)
-    const all = !opts.ref && (opts.detail || opts.section === 'all')
+    const all = !opts.ref && opts.section === 'all'
     assert.equal(model.item.evidence?.text, all ? details.item.evidence?.text : undefined)
   }
   return details
 }
-const update = async (a, changes, version?) => {
-  const result = await a.tool('todo_update', { version, changes })
+const write = async (a, name, changes, version?) => {
+  const result = await a.tool(name, { changes, ...(version !== undefined && { version }) })
   const model = JSON.parse(result.content[0].text)
   assert.equal(model.ok, true)
   assert.equal(model.version, result.details.version)
-  assert.deepEqual(model.applied.map((row) => row.op), changes.map((row) => row.op))
+  const field = name === 'todo_edit' ? 'op' : 'status'
+  assert.deepEqual(model.applied.map(row => row[field]), changes.map(row => row[field]))
   return model
 }
+const edit = (a, changes, version?) => write(a, 'todo_edit', changes, version)
+const status = (a, changes, version?) => write(a, 'todo_status', changes, version)
 const removed = (ref) => ({ message: 'Work reference removed or outside this branch ' + ref })
 test('pi-fold classifies actual questionnaire outcomes', async () => {
   const output = join(home, 'fold-test.mjs')
@@ -79,7 +86,7 @@ test('pi-fold classifies actual questionnaire outcomes', async () => {
 
 test('approval, launch and revision leave the active manual list alone', async () => {
   const a = await harness([planMode, todo, questionnaire])
-  await update(a, [{ op: 'add', id: 'M', title: '原有记录', detail: { constraints: ['独立详情'] } }])
+  await edit(a, [{ op: 'add', id: 'M', title: '原有记录', detail: { constraints: ['独立详情'] } }])
   const before = await read(a)
   await a.command('plan', 'start')
   await a.tool('plan_submit', sample)
@@ -106,16 +113,16 @@ test('a real fork keeps local details but isolates list progress, tree follows t
   sm.appendMessage({ role: 'user', content: 'begin', timestamp: Date.now() })
   sm.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'ready' }], timestamp: Date.now() })
   const a = await harness([todo], sm)
-  await update(a, [{ op: 'add', id: 'T1', title: 'A', detail: { constraints: ['独有标记1'] } }])
+  await edit(a, [{ op: 'add', id: 'T1', title: 'A', detail: { constraints: ['独有标记1'] } }])
   const branch = sm.getLeafId()
-  await update(a, [{ op: 'start', id: 'T1' }])
+  await status(a, [{ status: 'in_progress', id: 'T1' }])
   const started = sm.getLeafId(),
     original = await read(a)
   const b = await harness([todo], SessionManager.forkFrom(sm.getSessionFile(), home, home))
   const copied = await read(b)
   assert.notEqual(copied.listId, original.listId)
   assert.notEqual(copied.items[0].detail.file, original.items[0].detail.file)
-  assert.match((await read(b, { id: 'T1', detail: true })).detailText, /独有标记1/)
+  assert.match((await read(b, { id: 'T1', section: 'all' })).detailText, /独有标记1/)
   sm.branch(branch)
   await a.fire('session_tree', { oldLeafId: started, newLeafId: branch })
   assert.equal((await read(a)).items[0].status, 'pending')
@@ -132,11 +139,11 @@ test('a shared plan source is readable by ref only while linked on the active br
   await a.command('plan', 'approve')
   const [one, two] = JSON.parse((await a.tool('plan_read')).content[0].text).tasks.map(t => t.ref)
   await a.command('plan', 'implement')
-  await update(a, [{ op: 'add', id: 'A', title: '准备材料' }])
+  await edit(a, [{ op: 'add', id: 'A', title: '准备材料' }])
   const unlinkedLeaf = a.sm.getLeafId()
   const query = { ref: one, section: 'constraints' }
   await assert.rejects(read(a, query), /[Uu]nlinked/)
-  await update(a, [
+  await edit(a, [
     { op: 'add', id: 'B', title: '第一次检查', refs: [one] },
     { op: 'add', id: 'C', title: '第二次检查', refs: [one] },
   ])
@@ -166,7 +173,7 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   assert.ok(two && three)
   await a.command('plan', 'implement')
   assert.equal((await read(a)).listId, null)
-  await update(a, [
+  await edit(a, [
     { op: 'add', id: 'W1', title: '联调', refs: [two, three], detail: { constraints: ['仅本次联调'] } },
     { op: 'add', id: 'W2', title: '整理结果', dependsOn: ['W1'] },
   ])
@@ -189,11 +196,11 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   const section = await read(a, query)
   assert.match(section.workText, /独有标记2/)
   assert.doesNotMatch(section.workText, /独有标记3|本地验证/)
-  await update(
+  await status(
     a,
     [
-      { op: 'complete', id: 'W1', evidence: '首次联调通过' },
-      { op: 'complete', id: 'W2' },
+      { status: 'completed', id: 'W1', evidence: '首次联调通过' },
+      { status: 'completed', id: 'W2' },
     ],
     before.version,
   )
@@ -227,16 +234,17 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   )
   const w = after.items[0]
   assert.deepEqual(w.evidence, evidence)
-  assert.deepEqual(w.refs[0].changedSections, ['suggestions'])
+  assert.equal(w.refs[0].changed, true)
+  assert.equal(w.refs[1].changed, undefined)
   assert.notEqual(w.refs[0].version, linked[0].version)
   assert.equal(w.refs[1].version, linked[1].version)
   assert.match((await read(a, query)).workText, /新建议/)
-  await update(
+  await status(
     a,
-    [{ op: 'complete', id: 'W1', evidence: '已核对新建议' }],
+    [{ status: 'completed', id: 'W1', evidence: '已核对新建议' }],
     after.version,
   )
-  const verified = (await read(a, { id: 'W1', detail: true })).item.evidence
+  const verified = (await read(a, { id: 'W1', section: 'all' })).item.evidence
   assert.equal(verified.text, '已核对新建议')
   assert.equal(verified.supplements, undefined)
   await a.command('plan', 'revise')
@@ -249,7 +257,7 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   await a.command('plan', 'implement')
   await assert.rejects(read(a, query), (e) => {
     assert.equal(e.message.split('\n')[0], removed(two).message)
-    assert.match(e.message, /todo_read/)
+    assert.match(e.message, /todo_get/)
     return true
   })
   assert.equal((await read(a)).items[0].status, 'completed')
@@ -296,7 +304,7 @@ test('approved source changes warn without blocking completion, invalid operatio
   const index = JSON.parse((await a.tool('plan_read')).content[0].text)
   const [one, two, three] = index.tasks.map((t) => t.ref)
   await a.command('plan', 'implement')
-  const { version } = await update(a, [
+  const { version } = await edit(a, [
     { op: 'add', id: 'A', title: '准备', detail: { acceptance: ['原始条件'] } },
     { op: 'add', id: 'B', title: '桌面端联调', refs: [one, two, three], dependsOn: ['A'] },
     { op: 'add', id: 'C', title: '下游', dependsOn: ['B'] },
@@ -316,35 +324,42 @@ test('approved source changes warn without blocking completion, invalid operatio
   const before = await read(a)
   assert.equal(before.version, version)
   const [unchanged, second, third] = (await detail('B')).item.refs
-  assert.equal(unchanged.changedSections, undefined)
-  assert.deepEqual(second.changedSections, ['suggestions'])
-  assert.deepEqual(third.changedSections, ['summary', 'acceptance'])
+  assert.equal(unchanged.changed, undefined)
+  assert.equal(second.changed, true)
+  assert.equal(third.changed, true)
   assert.match((await read(a, { id: 'B', ref: two, section: 'suggestions' })).workText, /优先复用/)
   assert.match((await read(a, { id: 'B', ref: three, section: 'acceptance' })).workText, /移动端补充验收/)
-  const batch = [
-    { op: 'add_detail', id: 'A', section: 'acceptance', text: '本批条件' },
-    { op: 'complete', id: 'A', evidence: '准备就绪' },
-    { op: 'complete', id: 'B' },
-    { op: 'start', id: 'C' },
-  ]
+  const edits = [{ op: 'add_detail', id: 'A', section: 'acceptance', text: '本批条件' }]
   const dir = storeDir(a.sm.getSessionId())
   const filesBefore = readdirSync(dir).sort()
-  await assert.rejects(update(a, batch, version - 1), /Stale version/)
-  await assert.rejects(update(a, [...batch, { op: 'start', id: 'missing' }], version), /Unknown task/)
+  await assert.rejects(edit(a, edits, version - 1), /Stale version/)
+  await assert.rejects(edit(a, [...edits, { op: 'remove', id: 'missing' }], version), /Unknown task/)
   assert.deepEqual(await read(a), before)
   assert.deepEqual(await detail('A'), original)
   assert.deepEqual(readdirSync(dir).sort(), filesBefore)
 
-  const receipt = await update(a, batch, version)
-  assert.equal(receipt.version, version + 1)
-  assert.deepEqual(receipt.applied.map((row) => row.id), ['A', 'A', 'B', 'C'])
+  const edited = await edit(a, edits, version)
+  assert.equal(edited.version, version + 1)
+  const batch = [
+    { status: 'completed', id: 'A', evidence: '准备就绪' },
+    { status: 'completed', id: 'B' },
+    { status: 'in_progress', id: 'C' },
+  ]
+  const afterEdit = await read(a)
+  await assert.rejects(status(a, batch, version), /Stale version/)
+  await assert.rejects(status(a, [...batch, { status: 'in_progress', id: 'missing' }], edited.version), /Unknown task/)
+  assert.deepEqual(await read(a), afterEdit)
+  assert.equal((await detail('A')).item.evidence, undefined)
+  const receipt = await status(a, batch, edited.version)
+  assert.equal(receipt.version, edited.version + 1)
+  assert.deepEqual(receipt.applied.map((row) => row.id), ['A', 'B', 'C'])
   assert.deepEqual((await read(a)).items.map((item) => item.status), ['completed', 'completed', 'in_progress'])
   assert.equal((await detail('A')).detailText.match(/本批条件/g)?.length, 1)
   assert.equal((await detail('A')).item.evidence.text, '准备就绪')
   assert.equal((await detail('B')).item.evidence, undefined)
-  assert.ok(receipt.warnings.includes('Changed ' + two + ' suggestions'))
-  assert.ok(receipt.warnings.includes('Changed ' + three + ' summary,acceptance'))
-  const summary = JSON.parse((await a.tool('todo_read')).content[0].text)
+  assert.ok(receipt.warnings.includes('Changed ' + two))
+  assert.ok(receipt.warnings.includes('Changed ' + three))
+  const summary = JSON.parse((await a.tool('todo_list')).content[0].text)
   assert.equal(summary.items[1].warningCount, 2)
   assert.doesNotMatch(JSON.stringify(summary), /优先复用|准备就绪|本批条件|work:/)
   assert.deepEqual(a.errors(), [])
@@ -375,14 +390,14 @@ test('a short approved plan needs no task list and retains its body when a bare 
 
 test('reusing display IDs cannot redirect standing refs across deletion, tree or a plan revision', async () => {
   const a = await harness([planMode, todo])
-  await update(a, [{ op: 'add', title: 'common' }])
+  await edit(a, [{ op: 'add', title: 'common' }])
   const branch = a.sm.getLeafId()
-  await update(a, [{ op: 'add', title: 'first branch' }])
+  await edit(a, [{ op: 'add', title: 'first branch' }])
   const [common, first] = (await read(a)).items
   const firstLeaf = a.sm.getLeafId()
   a.sm.branch(branch)
   await a.fire('session_tree', { oldLeafId: firstLeaf, newLeafId: branch })
-  await update(a, [{ op: 'add', title: 'second branch' }])
+  await edit(a, [{ op: 'add', title: 'second branch' }])
   const second = (await read(a)).items
   assert.equal(common.ref, second[0].ref)
   assert.equal(first.id, second[1].id)
@@ -390,7 +405,7 @@ test('reusing display IDs cannot redirect standing refs across deletion, tree or
   assert.throws(() => resolveWork(a.ctx, first.ref), removed(first.ref))
   const changes = []
   a.events.on('work:changed', (e) => changes.push(...e.refs))
-  await update(
+  await edit(
     a,
     [
       { op: 'remove', id: second[1].id },

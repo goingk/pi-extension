@@ -19,6 +19,47 @@ function host() {
 
 const update = { op: 'update', id: 'T', title: '新标题' }
 
+for (const status of ['in_progress', 'completed']) {
+  test('编辑祖先不能让子项继承未完成的前置，冲突时回滚整批 ' + status, () => {
+    const { apply, read } = host()
+    const { version } = apply([
+      { op: 'add', id: 'D', title: '前置' },
+      { op: 'add', id: 'P', title: '另一父项', dependsOn: ['D'] },
+      { op: 'add', id: 'M', title: '中间项', parentId: 'T' },
+      { op: 'add', id: 'C', title: '执行项', parentId: 'M' },
+      status === 'completed' ? { op: 'complete', id: 'C', evidence: '通过' } : { op: 'start', id: 'C' },
+    ])
+    const before = read()
+    const child = () => read().active!.tasks.find(t => t.id === 'C')!
+    const saved = child()
+    for (const link of [{ dependsOn: ['D'] }, { parentId: 'P' }]) {
+      assert.throws(() => apply([
+        { op: 'update', id: 'M', goal: '不应保存' },
+        { op: 'update', id: 'T', ...link },
+      ], version), /Change 2 \(T\): Incomplete dependencies for: C - D/)
+      assert.deepEqual(read(), before)
+    }
+    const done = apply([{ op: 'complete', id: 'D' }])
+    apply([{ op: 'update', id: 'T', parentId: 'P' }], done.version)
+    assert.equal(child().status, status)
+    assert.equal(child().completedAt, saved.completedAt)
+    assert.deepEqual(child().evidence, saved.evidence)
+    assert.throws(() => apply([{ op: 'pending', id: 'D' }]), /Active or completed dependents: C/)
+  })
+}
+
+test('调整父项不能把执行中的后代移到阻塞的上级下', () => {
+  const { apply, read } = host()
+  const { version } = apply([
+    { op: 'add', id: 'P', title: '受限父项' }, { op: 'block', id: 'P' },
+    { op: 'add', id: 'C', title: '子项', parentId: 'T' }, { op: 'start', id: 'C' },
+  ])
+  const before = read()
+  assert.throws(() => apply([{ op: 'update', id: 'T', parentId: 'P' }], version),
+    /Restricted parent for active task: C - P/)
+  assert.deepEqual(read(), before)
+})
+
 for (const status of ['pending', 'in_progress', 'blocked']) {
   test('更新保持本步状态 ' + status, () => {
     const { apply, version, read } = host()

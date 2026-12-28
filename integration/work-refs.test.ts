@@ -68,7 +68,8 @@ test('legacy detail files keep their fingerprints, language and section boundari
     const patch = { op: 'replace', section: 'acceptance', id: 'A1', text: 'old' } as const
     assert.equal(storage.patchDetail(a.ctx, detail, [patch]), detail)
     const next = storage.patchDetail(a.ctx, detail, [{ ...patch, text: 'new\u2028line\u2029paragraph' }])
-    assert.equal(next.revision, 5)
+    if (storage === planStorage) assert.equal(next.revision, 5)
+    else assert.equal(Object.hasOwn(next, 'revision'), false)
     assert.equal(storage.readDocument(a.ctx, next).acceptance[0].text, 'new\u2028line\u2029paragraph')
     assert.match(readFileSync(detailPath(a.ctx, next), 'utf8'), /^# Task details[\s\S]*new/)
     assert.equal(readFileSync(detailPath(a.ctx, detail), 'utf8'), raw)

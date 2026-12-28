@@ -49,7 +49,10 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
     'write',
     'edit',
     'spawn_agent',
-    'todo_update',
+    'todo_list',
+    'todo_get',
+    'todo_status',
+    'todo_edit',
     'todo_delegate',
     'shell',
     'evaluate',
@@ -275,7 +278,7 @@ test('Plan phase note is independent of optional tools and permissions', async (
   await a.command('plan', 'start')
   const note = (await a.fire('before_agent_start'))[0].message
   a.append(note)
-  a.runtime.getActiveTools = () => ['ask_user_question', 'todo_read', 'spawn_agent', 'plan_read']
+  a.runtime.getActiveTools = () => ['ask_user_question', 'todo_list', 'todo_get', 'todo_status', 'todo_edit', 'spawn_agent', 'plan_read']
   assert.deepEqual(await a.fire('before_agent_start'), [])
   const b = await harness([planMode, questionnaire])
   await b.command('plan', 'start')

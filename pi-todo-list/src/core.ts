@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import {
   detailPath,
-  loadState,
   makeDetail,
   patchDetail,
   plain,
@@ -16,6 +15,7 @@ import {
   withoutSnapshotNotice,
 } from './common/storage.ts'
 import { updatePanel } from './common/panel.ts'
+import { readState, requireUnchangedTargets, StaleVersion, STATE_KEY } from './state.ts'
 import { countsOf, panelLines, progressStats, taskStatusLabel } from './render.ts'
 import {
   type ChangeResult,
@@ -33,55 +33,13 @@ import {
   type UpdateResult,
 } from './types.ts'
 
-export const STATE_KEY = 'pw:todo:v1'
+export { STATE_KEY }
 
 export type TodoCtx = Pick<ExtensionContext, 'sessionManager'> &
   Partial<Pick<ExtensionContext, 'ui' | 'hasUI' | 'mode'>>
 
 function now(): number {
   return Date.now()
-}
-
-function freshState(sid: string): TodoState {
-  return { schema: 1, ownerSessionId: sid, version: 0, history: [], imports: {}, plans: {}, updatedAt: now() }
-}
-
-function normalizeList(raw: any): TodoList {
-  return {
-    listId: String(raw?.listId ?? ''),
-    ...(raw?.sourceListId ? { sourceListId: String(raw.sourceListId) } : {}),
-    title: typeof raw?.title === 'string' ? raw.title : '待办清单',
-    goal: typeof raw?.goal === 'string' ? raw.goal : '',
-    constraints: Array.isArray(raw?.constraints)
-      ? raw.constraints.filter((x: any) => typeof x === 'string')
-      : [],
-    tasks: Array.isArray(raw?.tasks) ? raw.tasks : [],
-    version: Number.isInteger(raw?.version) ? raw.version : 0,
-    source: raw?.source === 'plan' ? 'plan' : 'manual',
-    ...(raw?.planId ? { planId: raw.planId } : {}),
-    ...(raw?.approvalId ? { approvalId: raw.approvalId } : {}),
-    ...(Number.isInteger(raw?.planRevision) ? { planRevision: raw.planRevision } : {}),
-    createdAt: Number.isFinite(raw?.createdAt) ? raw.createdAt : 0,
-    updatedAt: Number.isFinite(raw?.updatedAt) ? raw.updatedAt : 0,
-    ...(Number.isFinite(raw?.archivedAt) ? { archivedAt: raw.archivedAt } : {}),
-    ...(raw?.archiveReason ? { archiveReason: raw.archiveReason } : {}),
-  }
-}
-
-function readState(ctx: TodoCtx): TodoState {
-  const sid = ctx.sessionManager.getSessionId()
-  const raw = loadState<TodoState>(ctx, STATE_KEY)
-  if (!raw || (raw as any).schema !== 1) return freshState(sid)
-  return {
-    schema: 1,
-    ownerSessionId: typeof raw.ownerSessionId === 'string' ? raw.ownerSessionId : sid,
-    version: Number.isInteger(raw.version) ? raw.version : 0,
-    ...(raw.active ? { active: normalizeList(raw.active) } : {}),
-    history: Array.isArray(raw.history) ? raw.history.map(normalizeList) : [],
-    imports: raw.imports && typeof raw.imports === 'object' ? { ...raw.imports } : {},
-    plans: raw.plans && typeof raw.plans === 'object' ? { ...raw.plans } : {},
-    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now(),
-  }
 }
 
 function archiveIntoHistory(
@@ -104,19 +62,15 @@ function adoptForSession(state: TodoState, sid: string): void {
     const original = list.listId
     list.sourceListId = original
     list.listId = 'list-' + randomUUID()
-    for (const record of [...Object.values(state.imports), ...Object.values(state.plans)])
-      if (record.listId === original) record.listId = list.listId
     for (const task of list.tasks) {
       if (task.status === 'in_progress') {
         task.status = 'pending'
         task.takeover = true
         delete task.agentId
-        task.revision = (task.revision ?? 0) + 1
         task.updatedAt = now()
       } else if (task.agentId && task.status !== 'completed' && task.status !== 'cancelled') {
         // 解除分叉副本中非完成任务的执行者绑定；已完成任务保留证据。
         delete task.agentId
-        task.revision = (task.revision ?? 0) + 1
         task.updatedAt = now()
       }
     }
@@ -128,10 +82,7 @@ function commit(pi: ExtensionAPI, ctx: TodoCtx, state: TodoState, previousId?: s
   state.version += 1
   const at = now()
   state.updatedAt = at
-  if (state.active) {
-    state.active.version = state.version
-    state.active.updatedAt = at
-  }
+  if (state.active) state.active.updatedAt = at
   const groups = state.active ? [listSnapshot(state.active)] : []
   if (previousId && previousId !== state.active?.listId)
     groups.push({ group: 'todo:' + previousId, items: [] })
@@ -331,11 +282,7 @@ function replaceEvidence(state: TodoState, task: Task, text: string | undefined,
     delete task.evidence
     return
   }
-  task.evidence = {
-    text,
-    version: state.version + 1,
-    at: now(),
-  }
+  task.evidence = { text, at: now() }
 }
 
 function completeOnTask(
@@ -376,7 +323,6 @@ function completeOnTask(
   task.takeover = false
   delete task.agentId
   delete task.blockReason
-  task.revision = (task.revision ?? 0) + 1
   return true
 }
 
@@ -398,7 +344,6 @@ function startOnTask(state: TodoState, task: Task): boolean {
   task.status = 'in_progress'
   task.takeover = false
   task.updatedAt = now()
-  task.revision = (task.revision ?? 0) + 1
   return true
 }
 
@@ -413,7 +358,6 @@ function blockOnTask(task: Task, reason: unknown): boolean {
     if (blockReason !== undefined) {
       task.blockReason = blockReason
       task.updatedAt = now()
-      task.revision = (task.revision ?? 0) + 1
       return true
     }
     return false
@@ -424,7 +368,6 @@ function blockOnTask(task: Task, reason: unknown): boolean {
   if (blockReason !== undefined) task.blockReason = blockReason
   else delete task.blockReason
   task.updatedAt = now()
-  task.revision = (task.revision ?? 0) + 1
   return true
 }
 
@@ -434,7 +377,6 @@ function unblockOnTask(task: Task): boolean {
   delete task.agentId
   task.status = 'pending'
   task.updatedAt = now()
-  task.revision = (task.revision ?? 0) + 1
   return true
 }
 
@@ -452,7 +394,6 @@ function cancelOnTask(state: TodoState, task: Task): boolean {
   task.status = 'cancelled'
   task.takeover = false
   task.updatedAt = now()
-  task.revision = (task.revision ?? 0) + 1
   return true
 }
 
@@ -479,11 +420,10 @@ function reopenOnTask(state: TodoState, task: Task): boolean {
   task.status = 'pending'
   task.takeover = false
   task.updatedAt = now()
-  task.revision = (task.revision ?? 0) + 1
   return true
 }
 
-function historySummaries(state: TodoState): HistorySummary[] {
+export function historySummaries(state: TodoState): HistorySummary[] {
   return state.history
     .slice()
     .reverse()
@@ -498,21 +438,14 @@ function historySummaries(state: TodoState): HistorySummary[] {
         counts,
         ...(list.archivedAt !== undefined ? { archivedAt: list.archivedAt } : {}),
         ...(list.archiveReason ? { archiveReason: list.archiveReason } : {}),
-        ...(list.planId ? { planId: list.planId } : {}),
-        ...(list.planRevision !== undefined ? { planRevision: list.planRevision } : {}),
       }
     })
-}
-
-export function listHistory(pi: ExtensionAPI, ctx: TodoCtx): HistorySummary[] {
-  return historySummaries(ensureTodo(pi, ctx))
 }
 
 function taskSummary(
   ctx: TodoCtx,
   task: Task,
-  includeReport: boolean,
-  includeEvidence: boolean,
+  includeDetails: boolean,
 ): TaskSummary {
   const out: TaskSummary = {
     id: task.id,
@@ -520,16 +453,13 @@ function taskSummary(
     status: task.status,
     statusLabel: taskStatusLabel(task),
     dependsOn: [...task.dependsOn],
-    ...(task.approved ? { approved: true } : {}),
     ...(task.parentId ? { parentId: task.parentId } : {}),
-    ...(task.approvalId ? { approvalId: task.approvalId, planRevision: task.planRevision } : {}),
     ...(task.goal ? { goal: task.goal } : {}),
     ...(task.blockReason ? { blockReason: task.blockReason } : {}),
     ...(task.takeover ? { takeover: true } : {}),
   }
   if (task.detail) {
     out.detail = {
-      revision: task.detail.revision,
       hash: task.detail.hash,
       counts: { ...task.detail.counts },
       file: detailPath(ctx, task.detail),
@@ -540,19 +470,10 @@ function taskSummary(
       agentId: task.report.agentId,
       ok: task.report.ok,
       at: task.report.at,
-      ...(includeReport ? { summary: task.report.summary } : {}),
+      ...(includeDetails ? { summary: task.report.summary } : {}),
     }
   }
-  if (task.evidence) {
-    out.evidence = {
-      version: task.evidence.version,
-      ...(task.evidence.taskVersion !== undefined ? { taskVersion: task.evidence.taskVersion } : {}),
-      versions: task.evidence.versions,
-      ...(includeEvidence ? { reviews: task.evidence.reviews, supplements: task.evidence.supplements } : {}),
-      at: task.evidence.at,
-      ...(includeEvidence ? { text: task.evidence.text } : {}),
-    }
-  }
+  if (task.evidence) out.evidence = includeDetails ? task.evidence : { at: task.evidence.at }
   return out
 }
 
@@ -566,18 +487,17 @@ export function readTodo(pi: ExtensionAPI, ctx: TodoCtx, opts: ReadOptions = {})
     stateKey: STATE_KEY,
     listId: null,
     historyCount: state.history.length,
-    ...(opts.includeHistory ? { history: historySummaries(state) } : {}),
   }
   const list = state.active
   if (!list && (opts.ref !== undefined || opts.id !== undefined)) throw Error('No list')
   if (!list) return { ...base, message: 'No list' }
   const summarize = (task: Task) => {
-    const summary = taskSummary(ctx, task, wantDetail, wantDetail)
+    const summary = taskSummary(ctx, task, wantDetail)
     describeWork(pi, ctx, list, task, summary)
     if (task.parentId)
       summary.parents = ancestorsOf(list.tasks, task.id).map((parent) => {
-        const { id, detail } = taskSummary(ctx, parent, false, false)
-        return { id, detail }
+        const { id, status, detail } = taskSummary(ctx, parent, false)
+        return { id, status, detail }
       })
     return summary
   }
@@ -587,9 +507,6 @@ export function readTodo(pi: ExtensionAPI, ctx: TodoCtx, opts: ReadOptions = {})
     title: list.title,
     goal: list.goal,
     source: list.source,
-    ...(list.planId ? { planId: list.planId } : {}),
-    ...(list.approvalId ? { approvalId: list.approvalId } : {}),
-    ...(list.planRevision !== undefined ? { planRevision: list.planRevision } : {}),
     constraintsCount: list.constraints.length,
   }
   const getDetail = (task: Task): { text?: string; error?: string } => {
@@ -684,7 +601,6 @@ function ensureActive(state: TodoState): TodoList {
     goal: '独立任务清单',
     constraints: [],
     tasks: [],
-    version: state.version,
     source: 'manual',
     createdAt: at,
     updatedAt: at,
@@ -761,12 +677,24 @@ function validatePatches(changes: Patch[]) {
   }
 }
 
-export function applyChanges(pi: ExtensionAPI, ctx: TodoCtx, input: UpdateInput): UpdateResult {
+export function applyChanges(
+  pi: ExtensionAPI, ctx: TodoCtx, input: UpdateInput, policy: 'strict' | 'unchangedTargets' = 'strict',
+): UpdateResult {
   if (!input || typeof input !== 'object' || !Array.isArray(input.changes))
     throw Error('Missing changes')
   if (input.changes.length === 0) throw Error('Empty changes')
   if (input.changes.length > 100) throw Error('Change limit 100')
   const state = ensureTodo(pi, ctx)
+  const { version, changes } = input
+  if (version !== undefined) {
+    if (!Number.isSafeInteger(version)) throw Error('Invalid version')
+    if (version !== state.version) {
+      if (policy === 'strict') throw new StaleVersion(state.version)
+      requireUnchangedTargets(ctx, state, version, changes)
+    }
+  } else if (changes.some(c => c && VERSIONED_OPS.has(String(c.op)))) {
+    throw Error('Missing version, current v' + state.version)
+  }
   const previousId = state.active?.listId
   // Validation and detail reads share the staged files. Publish them before any session write.
   const position = { index: -1 }
@@ -788,7 +716,7 @@ export function applyChanges(pi: ExtensionAPI, ctx: TodoCtx, input: UpdateInput)
     if (!result.completion) continue
     const { list, task } = result.completion
     delete result.completion
-    const summary = taskSummary(ctx, task, false, false)
+    const summary = taskSummary(ctx, task, false)
     describeWork(pi, ctx, list, task, summary)
     if (summary.warnings?.length) {
       result.warning = summary.warnings.join(' | ')
@@ -829,16 +757,6 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
   }
   if (state.active) rememberList(state.active)
   const setRefs = refEditor(ctx, local)
-  const versionProvided = input.version
-  if (versionProvided !== undefined) {
-    if (!Number.isInteger(versionProvided)) throw Error('Invalid version')
-    if (versionProvided !== state.version) {
-      throw Error('Stale version, current v' + state.version)
-    }
-  }
-  if (input.changes.some((c) => c && VERSIONED_OPS.has(String(c.op))) && versionProvided === undefined) {
-    throw Error('Missing version, current v' + state.version)
-  }
   const applied: (ChangeResult & { completion?: { list: TodoList; task: Task } })[] = []
   let changed = false
   for (const [index, change] of input.changes.entries()) {
@@ -882,10 +800,6 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         dependsOn,
         ...(parentId ? { parentId } : {}),
         status: 'pending',
-        approved: false,
-        origin: 'manual',
-        revision: 1,
-        scopeRevision: 1,
         createdAt: at,
         updatedAt: at,
       }
@@ -956,6 +870,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
           touched = true
         }
       }
+      let relationsChanged = false
       if (change.parentId !== undefined) {
         let p: string | undefined
         if (change.parentId !== null && change.parentId !== '') {
@@ -970,6 +885,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
             throw Error('Closed parent')
           if (p === undefined) delete task.parentId
           else task.parentId = p
+          relationsChanged = true
           touched = true
         }
       }
@@ -977,6 +893,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         const deps = normalizeDeps(list, change.dependsOn)
         if (deps.length !== task.dependsOn.length || deps.some((id, i) => id !== task.dependsOn[i])) {
           task.dependsOn = deps
+          relationsChanged = true
           touched = true
         }
       }
@@ -994,20 +911,14 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       }
       if (touched) {
         validateGraph(list.tasks)
-        if (task.status === 'in_progress') {
-          const anc = ancestorsOf(list.tasks, task.id)
-          const badAnc = anc.find((a) => ['blocked', 'cancelled', 'completed'].includes(a.status))
-          if (badAnc) throw Error('Restricted parent for active task: ' + badAnc.id)
-          const unmet = effectiveDeps(list.tasks, task).filter((d) => d.status !== 'completed')
-          if (unmet.length)
-            throw Error('Incomplete dependencies: ' + unmet.map((d) => d.id).join(', '))
+        // Children inherit dependencies. Reject an incompatible edit instead
+        // of changing the status or completion evidence of any affected task.
+        checkEditedRelations(list.tasks, task)
+        if (relationsChanged) {
+          for (const item of descendantsOf(list.tasks, task.id))
+            checkEditedRelations(list.tasks, item)
         }
-        const impacted = new Set([task.id])
-        extendImpact(list.tasks, impacted)
-        for (const item of list.tasks) {
-          if (!impacted.has(item.id)) continue
-          reviseScope(item, now())
-        }
+        task.updatedAt = now()
       }
       applied.push({
         op: 'update',
@@ -1033,7 +944,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
     }
     const task = requireTask(list, change.id)
     if (op === 'complete') {
-      const did = completeOnTask(ctx, state, task, change, versionProvided, detailIds)
+      const did = completeOnTask(ctx, state, task, change, input.version, detailIds)
       // Later operations can switch lists or reuse this display id.
       applied.push({ op, ...receipt(task, change), status: task.status, completion: { list, task: { ...task } } })
       changed ||= did
@@ -1076,7 +987,6 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         task.status = 'pending'
         delete task.agentId
         task.updatedAt = now()
-        task.revision = (task.revision ?? 0) + 1
         did = true
       } else if (['completed', 'cancelled'].includes(task.status)) did = reopenOnTask(state, task)
       applied.push({ op, ...receipt(task, change), status: task.status })
@@ -1089,25 +999,13 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
   return { applied, changed }
 }
 
-function extendImpact(tasks: readonly Task[], ids: Set<string>) {
-  const queue = [...ids]
-  for (const id of queue)
-    for (const task of tasks) {
-      if (ids.has(task.id) || !(task.parentId === id || task.dependsOn.includes(id))) continue
-      ids.add(task.id)
-      queue.push(task.id)
-    }
-}
-
-function reviseScope(task: Task, at: number): void {
-  task.scopeRevision = (task.scopeRevision ?? task.revision ?? 1) + 1
-  task.revision = (task.revision ?? 0) + 1
-  task.updatedAt = at
-  if (task.status === 'completed') {
-    task.status = 'pending'
-    delete task.completedAt
-    delete task.agentId
-    delete task.blockReason
-    task.takeover = false
+function checkEditedRelations(tasks: readonly Task[], task: Task) {
+  if (task.status !== 'in_progress' && task.status !== 'completed') return
+  if (task.status === 'in_progress') {
+    const parent = ancestorsOf(tasks, task.id).find(a => ['blocked', 'cancelled', 'completed'].includes(a.status))
+    if (parent) throw Error('Restricted parent for active task: ' + task.id + ' - ' + parent.id)
   }
+  const unmet = effectiveDeps(tasks, task).filter(d => d.status !== 'completed')
+  if (unmet.length)
+    throw Error('Incomplete dependencies for: ' + task.id + ' - ' + unmet.map(d => d.id).join(', '))
 }

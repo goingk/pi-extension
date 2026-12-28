@@ -12,44 +12,18 @@ export interface TaskReport {
   at: number
 }
 
-export type SourceReview = { ref: string; version: string } & (
-  | { evidence: string; reason?: never }
-  | { reason: string; evidence?: never }
-)
-
-export interface TaskEvidenceEntry {
+/** Only historical results carry review notes. New completions store text and time. */
+type LegacyReview = { ref: string; evidence?: string; reason?: string }
+export interface TaskEvidence {
   text: string
-  /** 记录该验收证据时的待办清单版本号。 */
-  version: number
   at: number
-  /** 记录该验收证据时的任务修订号。 */
-  taskVersion?: number
-  reviews?: SourceReview[]
-  /** 验收时关联工作项的内容指纹。 */
-  versions?: Record<string, string>
-}
-
-export interface TaskEvidence extends TaskEvidenceEntry {
-  /** 兼容旧记录中的补充证据。 */
-  supplements?: TaskEvidenceEntry[]
-}
-
-export interface SourceBaseline {
-  version: string
-  detail?: DetailIndex
-  constraintsHash: string
-  summaryHash?: string
+  reviews?: LegacyReview[]
+  supplements?: { text: string; reviews?: LegacyReview[] }[]
 }
 
 export interface Task extends TaskSpec {
   status: TaskStatus
   agentId?: string
-  approved?: boolean
-  origin?: 'plan' | 'manual'
-  planId?: string
-  approvalId?: string
-  planRevision?: number
-  revision?: number
   createdAt?: number
   updatedAt?: number
   completedAt?: number
@@ -59,8 +33,8 @@ export interface Task extends TaskSpec {
   evidence?: TaskEvidence
   /** 执行中被复制分叉后，等待新的执行者接手。 */
   takeover?: boolean
-  scopeRevision?: number
-  baseline?: Record<string, SourceBaseline>
+  /** 关联时的来源内容指纹，含间接来源。 */
+  baseline?: Record<string, string>
   /** 显式关联的外部工作项引用。 */
   refs?: string[]
 }
@@ -75,30 +49,11 @@ export interface TodoList {
   goal: string
   constraints: string[]
   tasks: Task[]
-  version: number
   source: ListSource
-  planId?: string
-  approvalId?: string
-  planRevision?: number
   createdAt: number
   updatedAt: number
   archivedAt?: number
   archiveReason?: ArchiveReason
-}
-
-/** 旧版本地数据兼容字段；新流程不再自动导入或同步计划。 */
-export interface ImportRecord {
-  planId: string
-  approvalId: string
-  revision: number
-  listId: string
-  importedAt: number
-}
-
-export interface PlanRecord {
-  listId: string
-  revision: number
-  approvalId: string
 }
 
 export interface TodoState {
@@ -107,8 +62,6 @@ export interface TodoState {
   version: number
   active?: TodoList
   history: TodoList[]
-  imports: Record<string, ImportRecord>
-  plans: Record<string, PlanRecord>
   updatedAt: number
 }
 
@@ -189,10 +142,9 @@ export interface UpdateResult {
 
 export interface WorkRefSummary {
   indirect?: boolean
-  revision?: number
   globalGoal?: string
   constraintsCount?: number
-  changedSections?: (Section | 'summary')[]
+  changed?: boolean
   ref: string
   id?: string
   title?: string
@@ -209,7 +161,6 @@ export interface ParticipantSummary {
   run: number
   role: string
   state: string
-  versions: Record<string, string>
 }
 
 export interface TaskSummary {
@@ -218,11 +169,8 @@ export interface TaskSummary {
   status: TaskStatus
   statusLabel: string
   dependsOn: string[]
-  approved?: boolean
   parentId?: string
-  parents?: Pick<TaskSummary, 'id' | 'detail'>[]
-  approvalId?: string
-  planRevision?: number
+  parents?: Pick<TaskSummary, 'id' | 'detail' | 'status'>[]
   goal?: string
   blockReason?: string
   takeover?: boolean
@@ -232,16 +180,8 @@ export interface TaskSummary {
   refs?: WorkRefSummary[]
   participants?: ParticipantSummary[]
   warnings?: string[]
-  evidence?: {
-    version: number
-    at: number
-    text?: string
-    taskVersion?: number
-    versions?: Record<string, string>
-    reviews?: SourceReview[]
-    supplements?: TaskEvidenceEntry[]
-  }
-  detail?: { revision: number; hash: string; counts: Record<Section, number>; file: string }
+  evidence?: Omit<TaskEvidence, 'text'> & { text?: string }
+  detail?: { hash: string; counts: Record<Section, number>; file: string }
   detailText?: string
   detailError?: string
   report?: { agentId: string; ok: boolean; at: number; summary?: string }
@@ -256,8 +196,6 @@ export interface HistorySummary {
   counts: Record<TaskStatus, number>
   archivedAt?: number
   archiveReason?: ArchiveReason
-  planId?: string
-  planRevision?: number
 }
 
 export interface ReadSummary {
@@ -267,9 +205,6 @@ export interface ReadSummary {
   title?: string
   goal?: string
   source?: ListSource
-  planId?: string
-  approvalId?: string
-  planRevision?: number
   constraintsCount?: number
   counts?: Record<TaskStatus, number>
   progress?: {
@@ -291,7 +226,6 @@ export interface ReadSummary {
   detailError?: string
   warnings?: string[]
   historyCount: number
-  history?: HistorySummary[]
   message?: string
 }
 
@@ -301,5 +235,4 @@ export interface ReadOptions {
   section?: Section
   /** 读取任务关联的外部工作项正文。 */
   ref?: string
-  includeHistory?: boolean
 }

@@ -50,6 +50,11 @@ const ERRORS: Record<string, string> = {
   'Change limit 100': '单次最多提交 100 项变更',
   'Use detail operations for item edits': '请使用增量操作编辑详情',
   'Invalid arguments': '参数错误，请核对当前操作的字段和类型',
+  'Invalid list arguments': '查看当前清单请用 todo_list({})，读取单项请用 todo_get',
+  'Invalid get arguments': '请指定任务 id 或关联来源 ref，可选填 section。查看清单请用 todo_list',
+  'Invalid status arguments': '请传入任务 id 和 status 或状态变更数组 changes，版本号放在最外层',
+  'Only blocked accepts reason': '只有阻塞状态可填写原因 reason',
+  'Only completed accepts evidence': '只有完成状态可填写结果 evidence',
   'Invalid batch. Supply version and a non-empty changes array': '请检查清单版本和变更列表',
   'Invalid update status': '更新时只能核对待办、执行中或已阻塞状态',
   'Invalid version': '版本号格式无效',
@@ -103,10 +108,6 @@ const ERRORS: Record<string, string> = {
   'Use dependsOn for local tasks': '清单内部依赖请用 dependsOn',
 }
 
-function categories(value: string) {
-  return value.split(',').map((key) => labels[key as Section] ?? '摘要或关联').join('、')
-}
-
 export function errorZh(error: unknown): string {
   const text = (error instanceof Error ? error.message : String(error)).split('\n')[0]
   const at = text.match(/^Change (\d+(?:-\d+)?)(?: \(([^)]+)\))?: ([\s\S]*)$/)
@@ -130,10 +131,7 @@ export function errorZh(error: unknown): string {
 }
 
 export function warningZh(value: string) {
-  if (value.startsWith('Changed ')) {
-    const [, ref, keys] = value.split(' ')
-    return ref + ' 版本变化 · ' + categories(keys)
-  }
+  if (value.startsWith('Changed ')) return '来源内容已变化 ' + value.split(' ')[1]
   return value.replace(/^Active participants /, '参与者仍活跃：')
     .replace(/^Offline snapshot /, '来源离线，使用当前分支快照 ')
     .replace(/^Unavailable /, '来源不可用 ').replace(/^Detached /, '来源已解除关联 ')
@@ -261,7 +259,7 @@ export function treeEntries(tasks: readonly Task[], opts: TreeOptions = {}): Tre
     const label = taskStatusLabel(task)
     let line = `${taskIcon(task)} ${safeText(task.id, 40)} ${safeText(task.title, 80)} · ${label}`
     if (task.status === 'blocked' && task.blockReason) line += '（' + safeText(task.blockReason, 40) + '）'
-    if (task.evidence) line += ` · ${task.status === 'completed' ? '结果' : '上次结果'} v${task.evidence.version}`
+    if (task.evidence) line += task.status === 'completed' ? ' · 有结果' : ' · 有上次结果'
     const foldHere =
       !!opts.fold &&
       kids.length > 0 &&
@@ -331,11 +329,6 @@ export function detailCountsText(counts: Record<Section, number> | undefined): s
   return `必须遵守 ${counts.constraints ?? 0} · 实现建议 ${counts.suggestions ?? 0} · 验收细节 ${counts.acceptance ?? 0}`
 }
 
-function historyLine(h: NonNullable<ReadSummary['history']>[number]): string {
-  const when = h.archivedAt ? new Date(h.archivedAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间'
-  return `${safeText(h.title, 36)} · ${h.completed}/${h.total} 完成 · ${h.source === 'plan' ? '计划' : '手动'}${h.planRevision ? ' v' + h.planRevision : ''} · 归档于 ${when}`
-}
-
 function workLines(task: NonNullable<ReadSummary['item']>) {
   const lines = task.ref ? ['自身引用 ' + task.ref] : []
   for (const source of task.refs ?? []) {
@@ -345,8 +338,6 @@ function workLines(task: NonNullable<ReadSummary['item']>) {
       source.title,
       source.goal,
       source.globalGoal === DEFAULT_WORK_GOAL ? '独立任务清单' : source.globalGoal,
-      source.version,
-      source.revision !== undefined ? 'v' + source.revision : '',
       source.error && '来源不可用',
       source.counts && detailCountsText(source.counts),
       source.constraintsCount ? '全局约束 ' + source.constraintsCount : '',
@@ -361,8 +352,6 @@ function workLines(task: NonNullable<ReadSummary['item']>) {
   }
   for (const p of task.participants ?? []) {
     lines.push('参与者 ' + safeText([p.id, '#' + p.run, p.role, p.state].join(' '), 240))
-    for (const [ref, version] of Object.entries(p.versions))
-      lines.push('  ' + safeText(ref, 80) + ' ' + safeText(version, 80))
   }
   if (task.participants?.length) lines.push('报告正文可按需通过参与者工具查看。')
   for (const warning of task.warnings ?? []) lines.push('提示 ' + safeText(warningZh(warning), 500))
@@ -378,7 +367,6 @@ export function renderReadText(result: ReadSummary): string {
   if (!result.listId) {
     out.push(`当前没有待办清单（版本 v${result.version}）`)
     if (result.historyCount) out.push(`历史清单 ${result.historyCount} 份，可用 /todo history 查看或恢复`)
-    for (const h of result.history ?? []) out.push(historyLine(h))
     return out.join('\n')
   }
   out.push(
@@ -387,7 +375,7 @@ export function renderReadText(result: ReadSummary): string {
   if (result.goal) out.push(`目标：${safeText(result.goal, 200)}`)
   if (result.source === 'plan')
     out.push(
-      `计划修订 v${result.planRevision ?? 0} · 全局约束 ${result.constraintsCount ?? 0} 项（全局约束可用任务 id、自身 ref 和 constraints 分类读取）`,
+      `全局约束 ${result.constraintsCount ?? 0} 项（全局约束可用任务 id、自身 ref 和 constraints 分类读取）`,
     )
   if (result.progress) {
     const p = result.progress
@@ -410,16 +398,14 @@ export function renderReadText(result: ReadSummary): string {
     if (t.dependsOn.length) out.push(`依赖：${t.dependsOn.map((d) => safeText(d, 40)).join('、')}`)
     if (t.detail)
       out.push(
-        `详情索引 v${t.detail.revision} · ${detailCountsText(t.detail.counts)} · 文件 ${safeText(t.detail.file, 240)}`,
+        `详情索引 · ${detailCountsText(t.detail.counts)} · 文件 ${safeText(t.detail.file, 240)}`,
       )
     for (const parent of t.parents ?? [])
       out.push(
         '继承 ' +
           parent.id +
           (parent.detail
-            ? ' · v' +
-              parent.detail.revision +
-              ' · ' +
+            ? ' · ' +
               detailCountsText(parent.detail.counts) +
               ' · ' +
               parent.detail.file
@@ -431,15 +417,13 @@ export function renderReadText(result: ReadSummary): string {
       )
     if (t.evidence)
       out.push(
-        `${t.status === 'completed' ? '完成结果' : '上次结果'}：v${t.evidence.version}${t.evidence.text ? ' · ' + safeText(t.evidence.text, 200) : '（使用 section: "all" 读取正文）'}`,
+        `${t.status === 'completed' ? '完成结果' : '上次结果'}${t.evidence.text ? ' · ' + safeText(t.evidence.text, 200) : '（使用 section: "all" 读取正文）'}`,
       )
     for (const entry of [t.evidence, ...(t.evidence?.supplements ?? [])]) {
       if (!entry) continue
       if (entry !== t.evidence) out.push('补充证据 ' + safeText(entry.text, 300))
       for (const row of entry.reviews ?? [])
-        out.push((row.reason ? '不适用 ' : '复核证据 ') + row.ref + ' ' + row.version + ' · ' + safeText(row.reason ?? row.evidence, 300))
-      for (const [ref, version] of Object.entries(entry.versions ?? {}))
-        out.push('已验证 ' + ref + ' ' + version)
+        out.push((row.reason ? '不适用 ' : '复核证据 ') + safeText(row.ref, 80) + ' · ' + safeText(row.reason ?? row.evidence, 300))
     }
     if (result.workText !== undefined) return renderSource()
     if (t.detailError) out.push(`详情读取失败：${errorZh(t.detailError)}`)
@@ -449,16 +433,15 @@ export function renderReadText(result: ReadSummary): string {
     return out.join('\n')
   }
   if (result.items) {
-    if (result.message) out.push('仅返回清单。用任务 id 和 section: "all" 读取单项详情。')
     if (result.items.some((t) => t.detail))
-      out.push('详情数量按 [必须遵守/实现建议/验收细节] 排列。用 todo_read(id, section) 读取单项分类。')
+      out.push('详情数量按 [必须遵守/实现建议/验收细节] 排列。用 todo_get({id, section}) 读取单项分类。')
     const entries = treeEntries(result.items as unknown as Task[], { fold: false })
     if (entries.length === 0) out.push('（暂无任务）')
     for (const e of entries) {
       const t = result.items.find((x) => x.id === e.id)
       let line = (e.depth > 0 ? '  '.repeat(e.depth - 1) + '└ ' : '') + e.text
       if (t?.detail)
-        line += ` · 详情 v${t.detail.revision} [${t.detail.counts.constraints}/${t.detail.counts.suggestions}/${t.detail.counts.acceptance}]`
+        line += ` · 详情 [${t.detail.counts.constraints}/${t.detail.counts.suggestions}/${t.detail.counts.acceptance}]`
       for (const p of t?.parents ?? [])
         if (p.detail)
           line +=
@@ -471,16 +454,12 @@ export function renderReadText(result: ReadSummary): string {
       if (t) out.push(...workLines(t))
     }
   }
-  if (result.history?.length) {
-    out.push('', `历史清单（${result.history.length}）：`)
-    result.history.forEach((h, i) => out.push(`${i + 1}. ${historyLine(h)}`))
-  }
   return out.join('\n')
 }
 
 export function renderUpdateText(result: UpdateResult): string {
   const ops: Record<string, string> = {
-    add: '新增', update: '修改', remove: '移除', pending: '退回待办', start: '开始', complete: '完成',
+    add: '新增', patch: '修改', update: '修改', remove: '移除', pending: '退回待办', start: '开始', complete: '完成',
     block: '阻塞', unblock: '解除阻塞', cancel: '取消', reopen: '重新打开', archive: '归档', clear: '清空', restore: '恢复',
   }
   const parts = result.applied.map((a) => {

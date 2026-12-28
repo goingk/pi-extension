@@ -1,8 +1,7 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import { changedSections, digest } from './common/storage.ts'
 import type { TodoCtx } from './core.ts'
-import type { SourceBaseline, Task, TaskSummary, TodoList, WorkRefSummary } from './types.ts'
-import { expandWork, participants, publishGroup, workRef, type Resolved } from './work-refs.ts'
+import type { Task, TaskSummary, TodoList, WorkRefSummary } from './types.ts'
+import { expandWork, participants, publishGroup, workRef } from './work-refs.ts'
 
 export const DEFAULT_WORK_GOAL = 'Independent tasks'
 
@@ -29,29 +28,12 @@ export function listSnapshot(list: TodoList) {
         globalGoal: defaultGoal ? DEFAULT_WORK_GOAL : list.goal,
         constraints: list.constraints,
         dependsOn: t.dependsOn,
-        detail: t.detail,
+        // Work requires revisions. Spread first to preserve the key order of legacy detail fingerprints.
+        detail: t.detail && { ...t.detail, revision: t.detail.revision ?? 1 },
         refs: t.parentId ? [byId.get(t.parentId)!, ...(t.refs ?? [])] : t.refs,
-        revision: t.scopeRevision ?? t.revision ?? 1,
+        revision: 1,
       })),
   }
-}
-
-function snapshot(item: Resolved): SourceBaseline {
-  const { title, goal, globalGoal, dependsOn, refs, version, detail, constraints } = item
-  return {
-    version, detail,
-    constraintsHash: digest(JSON.stringify(constraints ?? [])),
-    summaryHash: digest(JSON.stringify([title, goal, globalGoal, dependsOn, refs])),
-  }
-}
-
-function sourceSections(ctx: TodoCtx, old: SourceBaseline | undefined, next: SourceBaseline) {
-  const changes: NonNullable<WorkRefSummary['changedSections']> = changedSections(ctx, old?.detail, next.detail)
-  if ((old?.constraintsHash ?? digest('[]')) !== next.constraintsHash && !changes.includes('constraints'))
-    changes.unshift('constraints')
-  // Older snapshots cannot rule out a simultaneous summary change.
-  if (old?.summaryHash !== next.summaryHash || !changes.length) changes.unshift('summary')
-  return changes
 }
 
 export function refEditor(ctx: TodoCtx, local: ReadonlySet<string>) {
@@ -64,7 +46,7 @@ export function refEditor(ctx: TodoCtx, local: ReadonlySet<string>) {
     if (JSON.stringify(unique) === JSON.stringify(task.refs ?? [])) return false
 
     task.refs = unique
-    task.baseline = Object.fromEntries(items.map(item => [item.ref, task.baseline?.[item.ref] ?? snapshot(item)]))
+    task.baseline = Object.fromEntries(items.map(({ ref, version }) => [ref, task.baseline?.[ref] ?? version]))
     return true
   }
 }
@@ -91,7 +73,7 @@ export function describeWork(pi: ExtensionAPI, ctx: TodoCtx, list: TodoList, tas
   for (const root of task.refs ?? []) {
     try {
       for (const item of expandWork(ctx, [root])) {
-        const { ref, title, id, goal, globalGoal, revision, version, offline, refs } = item
+        const { ref, title, id, goal, globalGoal, version, offline, refs } = item
         if (sources.has(ref)) continue
         const source: WorkRefSummary = {
           ...(!task.refs?.includes(ref) ? { indirect: true } : {}),
@@ -100,7 +82,6 @@ export function describeWork(pi: ExtensionAPI, ctx: TodoCtx, list: TodoList, tas
           id,
           goal,
           globalGoal,
-          revision,
           version,
           offline,
           refs,
@@ -108,10 +89,9 @@ export function describeWork(pi: ExtensionAPI, ctx: TodoCtx, list: TodoList, tas
           counts: item.detail?.counts ?? { constraints: 0, suggestions: 0, acceptance: 0 },
         }
         sources.set(ref, source)
-        const old = task.baseline?.[ref]
-        if (old?.version !== version) {
-          source.changedSections = sourceSections(ctx, old, snapshot(item))
-          warnings.push('Changed ' + ref + ' ' + source.changedSections.join(','))
+        if (task.baseline?.[ref] !== version) {
+          source.changed = true
+          warnings.push('Changed ' + ref)
         }
         if (offline) warnings.push('Offline snapshot ' + ref)
       }
@@ -128,8 +108,8 @@ export function describeWork(pi: ExtensionAPI, ctx: TodoCtx, list: TodoList, tas
     for (const p of participants(pi, ctx, ref)) {
       const key = JSON.stringify([p.id, p.run])
       if (!rows.has(key)) {
-        const { id, run, role, state, versions } = p
-        rows.set(key, { id, run, role, state, versions: { ...versions } })
+        const { id, run, role, state } = p
+        rows.set(key, { id, run, role, state })
       }
     }
   }

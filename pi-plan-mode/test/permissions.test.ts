@@ -14,7 +14,7 @@ test('permission rows use registered metadata, sanitize controls and sort only t
     permissionRow({ n, on, base: false }, { sourceInfo: { source }, description }, true)
   const rows = [
     row('Agent', false, 'npm:@team/agents', 'Launch an agent'),
-    row('todo_read', true, 'git\\github.com\\goingk\\pi-extension\\pi-todo-list', '读取清单'),
+    row('todo_list', true, 'git\\github.com\\goingk\\pi-extension\\pi-todo-list', '读取清单'),
     row('read', true, 'builtin', 'Read \x1b[31mfiles\x1b[0m\nsafely'),
   ]
   const original = structuredClone(rows)
@@ -30,7 +30,7 @@ test('permission rows use registered metadata, sanitize controls and sort only t
   }
   assert.equal((await pickPermission(rpc, '工具', rows))?.n, 'read')
   assert.match(options[1], /✓ read.*Pi 内置.*Read files safely/)
-  assert.match(options[2], /✓ todo_read.*pi-todo-list.*读取清单/)
+  assert.match(options[2], /✓ todo_list.*pi-todo-list.*读取清单/)
   assert.match(options[3], /· Agent.*@team\/agents.*Launch an agent/)
   assert.deepEqual(rows, original)
   const skill = permissionRow(

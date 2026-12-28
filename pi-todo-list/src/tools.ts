@@ -2,6 +2,7 @@ import { Type as T } from 'typebox'
 import { Value } from 'typebox/value'
 import { Text } from '@earendil-works/pi-tui'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import { plain } from './common/storage.ts'
 import { applyChanges, operation, readTodo } from './core.ts'
 import { errorZh, renderReadText, renderUpdateText, safeText } from './render.ts'
 import type { Patch, ReadOptions, ReadSummary, Section, SourceReview, TaskChange, TaskSummary, UpdateInput, UpdateResult } from './types.ts'
@@ -195,10 +196,27 @@ function modelTask(item: TaskSummary, showResults: boolean) {
   }
 }
 
+// Keep guidance local to the read that exposes the corresponding choice.
+function readHint({ message, ref, item, detailText, detailError, progress }: ReadSummary, full: boolean) {
+  if (message || ref) return message
+  const hints: string[] = []
+  if (full && item?.detail && detailText && !detailError)
+    hints.push('All local sections and item IDs included. Use version for detail edits.')
+  if (item?.refs?.length)
+    hints.push('Read sources with sources[].ref alone. Source IDs are external.')
+  else if (item?.ref && !detailError)
+    hints.push('No linked sources.')
+  if (item?.ref && !detailError)
+    hints.push(item.status === 'cancelled' ? 'Reopen before handing off selfRef.' : 'selfRef is for handoff.')
+  if (progress?.completed || progress?.cancelled || item?.status === 'completed' || item?.status === 'cancelled')
+    hints.push('Same-task changes can share one ordered atomic batch, e.g. reopen, update, complete with confirmed evidence.')
+  return hints.join(' ') || undefined
+}
+
 function modelRead(result: ReadSummary, showResults: boolean) {
-  const { version, title, goal, progress, item, items, ref, detailText, detailError, message, history } = result
+  const { version, title, goal, progress, item, items, ref, detailText, detailError, history } = result
   return JSON.stringify({
-    version, message,
+    version, message: readHint(result, showResults),
     title: result.source === 'manual' && title === '待办清单' ? undefined : title,
     goal: result.source === 'manual' && goal === '独立任务清单' ? undefined : goal,
     constraintsCount: result.constraintsCount || undefined,
@@ -216,7 +234,9 @@ function recover(error: unknown): never {
   if (!(error instanceof Error)) throw error
   const message = error.message
   let tip = ''
-  if (/Unlinked ref|Work reference|work ref|detail verification failed/i.test(message))
+  if (message === 'Unlinked ref')
+    tip = 'For local details use todo_read({id:"...", section:"all"}) without ref. For linked sources use sources[].ref from todo_read({id:"..."}).'
+  else if (/Work reference|work ref|detail verification failed/i.test(message))
     tip = 'Use todo_read({id:"..."}) for linked sources[].ref. A selfRef requires its own id.'
   else if (/Detail requires id|Unknown section/.test(message))
     tip = 'Use todo_read({}) for IDs, then todo_read({id:"...", section:"all"}) or pass a linked ref.'
@@ -236,6 +256,14 @@ function recover(error: unknown): never {
 
 function failure(content: { type: string; text?: string }[]) {
   return new Text(errorZh(content.find((c) => c.type === 'text')?.text), 0, 0)
+}
+
+// Use storage's normalization on accepted writes. Later changes can overwrite the same item or reuse its ID.
+function receiptPreview(field: 'text' | 'evidence', value?: string): { text?: string; evidence?: string; truncated?: boolean } {
+  if (!value?.trim()) return {}
+  const saved = plain(value, value.length)
+  const chars = Array.from(saved)
+  return chars.length > 240 ? { [field]: chars.slice(0, 240).join(''), truncated: true } : { [field]: saved }
 }
 
 export function registerTools(pi: ExtensionAPI): void {
@@ -296,15 +324,17 @@ export function registerTools(pi: ExtensionAPI): void {
         if (isDetail(entry)) return {
           op: entry.op, id: row.id, title: row.title, section: entry.section,
           itemId: detailItemIds?.[patchIndex++], to: entry.to,
+          ...receiptPreview('text', entry.op === 'add_detail' || entry.op === 'replace_detail' ? entry.text : undefined),
         }
-        return row
+        return { ...row, ...receiptPreview('evidence', entry.op === 'complete' ? entry.evidence : undefined) }
       })
       const { ok, version, warnings, counts, total } = details
       // Keep every operation identifiable, even for batches with very long goals or dependency lists.
       const compact = JSON.stringify(applied).length > 12000
       const rows = compact ? applied.map(row => {
-        if ('itemId' in row) return row
-        const { goal, parentId, dependsOn, refs, reason, ...summary } = row
+        const { text, evidence, truncated, ...core } = row
+        if ('itemId' in core) return core
+        const { goal, parentId, dependsOn, refs, reason, ...summary } = core
         return summary
       }) : applied
       const receipt = { ok, version, applied: rows, compact: compact || undefined, warnings, counts, total }

@@ -1115,6 +1115,78 @@ test('平铺详情操作与清单更新共享原子批次和变更上限', async
   assert.deepEqual(readDocument(ctx, d).constraints, [{ id: 'A1', text: 'Double check' }])
 })
 
+test('仅成功读取本地全部详情时提示已包含所有分类和条目编号', async () => {
+  const { pi, ctx } = makeHost()
+  const tools: any[] = []
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const read = async (args: object) => {
+    const result = await tools[0].execute('read', args, undefined, undefined, ctx)
+    return JSON.parse(result.content[0].text)
+  }
+  applyChanges(pi, ctx, { changes: [
+    { op: 'add', id: 'A', title: '发布', detail: { constraints: ['离线'], acceptance: ['通过'] } },
+    { op: 'add', id: 'B', title: '文档' },
+  ] })
+  const all = { id: 'A', section: 'all' }
+  const full = await read(all)
+  assert.match(full.message, /All local sections and item IDs/)
+  assert.match(full.detailText, /Constraints[\s\S]*C1[\s\S]*Suggestions[\s\S]*Acceptance[\s\S]*A1/)
+  assert.match(full.message, /No linked sources.*selfRef.*handoff/)
+  for (const args of [{ id: 'A' }, { id: 'A', section: 'constraints' }, { ...all, id: 'B' }]) {
+    const { message } = await read(args)
+    assert.match(message, /No linked sources/)
+    assert.doesNotMatch(message, /All local sections/)
+  }
+  assert.equal((await read({ ...all, ref: full.item.selfRef })).message, undefined)
+  const detail = ensureTodo(pi, ctx).active!.tasks[0].detail!
+  writeFileSync(detailPath(ctx, detail), 'corrupt')
+  const failed = await read(all)
+  assert.equal(failed.detailError, 'Invalid detail')
+  assert.equal(failed.message, undefined)
+})
+
+test('读到已关闭任务才提示连续操作，一批返工失败整批回滚', async () => {
+  const { pi, ctx } = makeHost()
+  const tools: any[] = []
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const call = async (tool: any, args: object) => {
+    const out = await tool.execute('test', args, undefined, undefined, ctx)
+    return JSON.parse(out.content[0].text)
+  }
+  const [read, write] = tools
+  const complete = { op: 'complete', id: 'A', evidence: '通过' }
+  const initial = await call(write, { changes: [
+    { op: 'add', id: 'A', title: '导出' }, { op: 'add', id: 'B', title: '同步' },
+  ] })
+  assert.equal((await call(read, {})).message, undefined)
+  const done = await call(write, { changes: [complete] })
+  assert.match((await call(read, {})).message, /ordered atomic batch/)
+  assert.match((await call(read, { id: 'A' })).message, /confirmed evidence/)
+  assert.doesNotMatch((await call(read, { id: 'B' })).message, /atomic batch/)
+  const changes = [
+    { op: 'reopen', id: 'A' }, { op: 'update', id: 'A', goal: '保留列宽' },
+    { ...complete, evidence: '复测通过' },
+  ]
+  await assert.rejects(call(write, { version: initial.version, changes }), /Stale version/)
+  await assert.rejects(call(write, { version: done.version, changes: [...changes, { op: 'start', id: 'A' }] }), /Cannot start/)
+  const unchanged = await call(read, { id: 'A', section: 'all' })
+  assert.equal(unchanged.version, done.version)
+  assert.equal(unchanged.item.evidence.text, '通过')
+  assert.equal(unchanged.item.goal, undefined)
+  const result = await call(write, { version: done.version, changes })
+  assert.equal(result.version, done.version + 1)
+  assert.equal(result.applied[2].evidence, '复测通过')
+  assert.equal((await call(read, { id: 'A' })).item.goal, '保留列宽')
+  await call(write, { changes: [{ op: 'cancel', id: 'B' }] })
+  const cancelled = await call(read, { id: 'B' })
+  assert.match(cancelled.message, /Reopen before handing off selfRef/)
+  assert.throws(() => resolveWork(ctx, cancelled.item.selfRef), /removed or outside this branch/)
+  await call(write, { changes: [{ op: 'reopen', id: 'B' }] })
+  assert.equal(resolveWork(ctx, cancelled.item.selfRef).id, 'B')
+})
+
 test('按 ref 只读当前分支活动清单的来源，区分直接、间接和自身，不给共享来源绑定任务', async () => {
   const { pi, ctx, sm } = makeHost()
   const tools: any[] = []
@@ -1142,13 +1214,18 @@ test('按 ref 只读当前分支活动清单的来源，区分直接、间接和
     { op: 'add', id: 'A', title: '任务甲', refs: [root], detail: { constraints: ['本地限制'] } },
     { op: 'add', id: 'B', title: '任务乙', refs: [root, child] },
   ] })
-  const { item } = await read({ id: 'A' })
+  const { item, message } = await read({ id: 'A' })
+  assert.match(message, /sources\[\]\.ref.*selfRef.*handoff/)
+  assert.doesNotMatch(message, /All local sections/)
+  const full = await read({ id: 'A', section: 'all' })
+  assert.match(full.message, /All local sections.*sources\[\]\.ref/)
   assert.equal(item.ref, undefined)
   assert.equal(item.refs, undefined)
   assert.match(item.selfRef, /^work:/)
   assert.deepEqual(item.sources.map((row: any) => [row.ref, row.indirect]), [[root, undefined], [child, true]])
   assert.equal((await read({ id: 'B' })).item.sources[1].indirect, undefined)
   const source = await read({ ref: child, section: 'all' })
+  assert.equal(source.message, undefined)
   assert.equal(source.item, undefined)
   assert.equal(source.source.globalGoal, '全局目标')
   assert.equal(source.source.goal, '来源目标')
@@ -1164,7 +1241,7 @@ test('按 ref 只读当前分支活动清单的来源，区分直接、间接和
   assert.equal((await read({ id: 'A', ref: child })).detailText, source.detailText)
   assert.match((await read({ id: 'A', ref: item.selfRef })).detailText, /本地限制/)
   for (const args of [{ id: 'T', ref: child }, { ref: unlinked }, { ref: item.selfRef }, { id: 'B', ref: item.selfRef }])
-    await assert.rejects(read(args), /Unlinked ref[\s\S]*sources/)
+    await assert.rejects(read(args), /Unlinked ref[\s\S]*without ref.*sources\[\]\.ref/)
   const removed = applyChanges(pi, ctx, { version: added.version, changes: [{ op: 'remove', id: 'B' }] })
   assert.equal((await read({ ref: child })).detailText, source.detailText)
   applyChanges(pi, ctx, { version: removed.version, changes: [
@@ -1187,7 +1264,7 @@ test('回执按执行顺序保留改名、目标、详情条目和被删除的�
   const changes = [
     { op: 'add', id: 'T', title: '原任务', goal: '原目标' },
     { op: 'update', id: 'T', title: '  新标题 ', goal: ' 修订\n目标 ' },
-    { op: 'add_detail', id: 'T', section: 'constraints', text: '不回显正文' },
+    { op: 'add_detail', id: 'T', section: 'constraints', text: '  初稿\r\n正文\u0001 ' },
     { op: 'move_detail', id: 'T', section: 'constraints', itemId: 'C1', to: 'suggestions' },
     { op: 'remove_detail', id: 'T', section: 'suggestions', itemId: 'C1' },
     { op: 'add_detail', id: 'T', section: 'constraints', text: '新增正文' },
@@ -1203,7 +1280,8 @@ test('回执按执行顺序保留改名、目标、详情条目和被删除的�
   assert.equal(applied[1].goal, '修订 目标')
   assert.equal(applied[3].to, 'suggestions')
   assert.equal(applied[6].goal, '')
-  assert.doesNotMatch(output.content[0].text, /正文|detailItemIds/)
+  assert.deepEqual(applied.slice(2, 6).map((x: any) => x.text), ['初稿\n正文', undefined, undefined, '新增正文'])
+  assert.doesNotMatch(output.content[0].text, /detailItem/)
 })
 
 test('超长回执精简重复的目标，保留所有任务和实际写入的完整目标', async () => {
@@ -1220,4 +1298,61 @@ test('超长回执精简重复的目标，保留所有任务和实际写入的�
   assert.deepEqual(result.applied.map((r: any) => [r.id, r.title]), changes.map(r => [r.id, r.title]))
   assert.ok(result.applied.every((r: any) => r.goal === undefined))
   assert.equal(readTodo(pi, ctx, { id: 'T9' }).item?.goal, goal)
+})
+
+test('回执逐步记录详情和完成结果，不泄露旧结果', async () => {
+  const { pi, ctx } = makeHost()
+  const tools: any[] = []
+  pi.on = () => {}
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const write = async (version: number, changes: any[]) => {
+    const out = await tools[1].execute('write', { version, changes }, undefined, undefined, ctx)
+    return JSON.parse(out.content[0].text).applied
+  }
+  const item = { id: 'T', section: 'acceptance', itemId: 'A1' }
+  const complete = { op: 'complete', id: 'T' }
+  const reopen = { op: 'reopen', id: 'T' }
+  const rows = await write(0, [
+    { op: 'add', id: 'T', title: '测试' },
+    { op: 'add_detail', id: 'T', section: item.section, text: '初稿' },
+    { op: 'replace_detail', ...item, text: ' 修订\r\n一 ' },
+    { op: 'replace_detail', ...item, text: '修订二' },
+    { ...complete, evidence: ' 第一次\r\n通过 ' },
+    { ...complete, evidence: '第二次通过' },
+  ])
+  assert.deepEqual(rows.slice(1, 4).map((x: any) => x.text), ['初稿', '修订\n一', '修订二'])
+  assert.deepEqual(rows.slice(4).map((x: any) => x.evidence), ['第一次\n通过', '第二次通过'])
+  const empty = await write(1, [complete, reopen, { ...complete, evidence: '  ' }])
+  assert.ok(empty.every((x: any) => !('evidence' in x)))
+  assert.equal(ensureTodo(pi, ctx).active!.tasks[0].evidence, undefined)
+  const prefix = '字'.repeat(239) + '🐱'
+  const full = prefix + '尾'
+  const long = await write(2, [reopen, { op: 'replace_detail', ...item, text: full }, { ...complete, evidence: full }])
+  assert.deepEqual([long[1].text, long[2].evidence], [prefix, prefix])
+  assert.ok(long[1].truncated && long[2].truncated)
+  const task = ensureTodo(pi, ctx).active!.tasks[0]
+  assert.equal(task.evidence?.text, full)
+  assert.equal(readDocument(ctx, task.detail!).acceptance[0].text, full)
+})
+
+test('批量压缩省略详情正文和证据，保留操作顺序、标题及条目标识', async () => {
+  const { pi, ctx } = makeHost()
+  const tools: any[] = []
+  pi.on = () => {}
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const text = '长'.repeat(300)
+  const changes = [
+    { op: 'add', id: 'T', title: '批量' },
+    ...Array.from({ length: 40 }, () => ({ op: 'add_detail', id: 'T', section: 'constraints', text })),
+    { op: 'complete', id: 'T', evidence: text },
+  ]
+  const out = await tools[1].execute('write', { version: 0, changes }, undefined, undefined, ctx)
+  const { applied, compact } = JSON.parse(out.content[0].text)
+  assert.equal(compact, true)
+  assert.deepEqual(applied.map((x: any) => x.op), changes.map(x => x.op))
+  assert.ok(applied.every((x: any) => x.id === 'T' && x.title === '批量'))
+  assert.equal(applied[40].itemId, 'C40')
+  assert.doesNotMatch(out.content[0].text, /长|truncated|evidence/)
 })

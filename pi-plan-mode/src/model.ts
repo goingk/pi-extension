@@ -243,20 +243,11 @@ function planTitle(p: Plan) {
 }
 
 export function check(ctx: Ctx, p: Plan) {
-  if (
-    !planTitle(p) ||
-    !p.goal ||
-    !chapters(p).some((ch) => ch.body || ch.refs.length) ||
-    !p.acceptance.length ||
-    !p.tasks.length
-  )
-    throw Error('Ready requires title, goal, body, tasks and acceptance')
+  if (!planTitle(p) || !p.goal || !chapters(p).some((ch) => ch.body || ch.refs.length))
+    throw Error('Ready requires title, goal and body')
   if (p.open.length) throw Error('Resolve open questions before review')
   validateGraph(p.tasks)
-  for (const t of p.tasks) {
-    if (t.detail) readDocument(ctx, t.detail)
-    if (!t.detail || !t.detail.counts.acceptance) throw Error('Missing acceptance for ' + t.id)
-  }
+  for (const t of p.tasks) if (t.detail) readDocument(ctx, t.detail)
 }
 function compare(ctx: Ctx, prev: Plan, p: Plan) {
   const result: string[] = []
@@ -314,6 +305,8 @@ export function submit(ctx: Ctx, original: Plan, args: Submission): Plan {
     if (!validId(id) || touched.has(id)) throw Error('Invalid or duplicate task ID')
     touched.add(id)
     const existing = p.tasks.find((t) => t.id === id)
+    if (change.baseHash !== undefined && change.baseHash !== existing?.detail?.hash)
+      throw Error('Stale details. Read again')
     if (change.remove) {
       if (!existing) throw Error('Task to remove not found')
       p.tasks = p.tasks.filter((t) => t.id !== id)
@@ -331,8 +324,6 @@ export function submit(ctx: Ctx, original: Plan, args: Submission): Plan {
       args.baseDraft !== original.draftId
     )
       throw Error('Existing details require current baseDraft or baseHash')
-    if (change.baseHash !== undefined && change.baseHash !== task.detail?.hash)
-      throw Error('Stale details. Read again')
     if (change.details) task.detail = makeDetail(ctx, change.details, refs, task.detail)
     if (change.detailPatch) {
       if (!task.detail) throw Error('Create details before patching')
@@ -365,14 +356,15 @@ export function indexOfPlan(p: Plan) {
     revision,
     status,
     planId,
-    draftId,
     baseDraft: draftId,
     open,
     constraints,
     acceptance,
-    tasks: tasks.map(({ workId, ...task }) =>
-      p.approved && p.approvalId ? { ...task, ref: workRef('plan:' + planId, task.id, workId) } : task,
-    ),
+    tasks: tasks.map(({ workId, detail, ...task }) => ({
+      ...task,
+      ...(detail ? { detail: { counts: detail.counts, refs: detail.refs } } : {}),
+      ...(p.approved && p.approvalId ? { ref: workRef('plan:' + planId, task.id, workId) } : {}),
+    })),
     sections: chapters(p).map(({ id, title, refs }) => ({ id, title, refs })),
     decisions: p.decisions.map((d) => d.id),
   }
@@ -388,7 +380,7 @@ export function toMarkdown(ctx: Ctx, p: Plan, full: boolean) {
     p.decisions.map((d) => d.id + ' · ' + d.text + (d.source ? '（来源 ' + d.source + '）' : '')),
   )
   list('未决问题', p.open)
-  out.push('', '## 任务与依赖')
+  if (p.tasks.length) out.push('', '## 任务与依赖')
   for (const t of p.tasks) {
     out.push(
       '',

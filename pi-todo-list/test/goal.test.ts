@@ -37,10 +37,8 @@ test('同名子项不自动继承，显式共享的相同目标可以并存', as
     { op: 'add', id: 'C', parentId: 'P', title: 'Compare', goal },
   ])
   const result = await read()
-  assert.deepEqual(result.items.map((x: any) => [x.id, x.goal]), [['P', goal], ['A', ''], ['B', goal], ['C', goal]])
-  assert.equal(result.write.example.version, result.version)
-  assert.match(result.write.status, /pending/)
-  assert.equal(result.write.detail, undefined)
+  assert.deepEqual(result.items.map((x: any) => [x.id, x.goal]), [['P', goal], ['A', undefined], ['B', goal], ['C', goal]])
+  assert.equal(result.write, undefined)
 })
 
 test('更新可分别保留目标与清空目标，失败时两者均回滚', async () => {
@@ -52,7 +50,7 @@ test('更新可分别保留目标与清空目标，失败时两者均回滚', as
   assert.deepEqual(await read(), before)
   await submit(changes, version)
   assert.equal((await read('A')).item.goal, 'Keep A')
-  assert.equal((await read('B')).item.goal, '')
+  assert.equal((await read('B')).item.goal, undefined)
 })
 
 test('新增和更新拒绝纯空白目标，整批保留原目标、版本和任务列表', async () => {
@@ -79,11 +77,11 @@ test('新增允许空串，显式清空只作用于指定任务', async () => {
     { op: 'add', id: 'A', parentId: 'P', title: 'Compare', goal: 'Shared' },
     { op: 'add', id: 'B', parentId: 'P', title: 'Check', goal: '' },
   ])
-  assert.equal((await read('B')).item.goal, '')
+  assert.equal((await read('B')).item.goal, undefined)
   await submit([{ op: 'update', id: 'A', goal: '' }], version)
   const next = await read()
   assert.equal(next.version, version + 1)
-  assert.deepEqual(next.items.map((x: any) => [x.id, x.goal]), [['P', 'Shared'], ['A', ''], ['B', '']])
+  assert.deepEqual(next.items.map((x: any) => [x.id, x.goal]), [['P', 'Shared'], ['A', undefined], ['B', undefined]])
 })
 
 test('标题、目标、阻塞原因保留内部空格，换行和制表符转换为单行', async () => {
@@ -96,7 +94,7 @@ test('标题、目标、阻塞原因保留内部空格，换行和制表符转�
   assert.deepEqual([item.title, item.goal, item.blockReason], ['A  B C', 'D   E F', 'G  H I'])
 })
 
-test('进行中任务仅调整目标内部空格也须更新版本并标为复验', async () => {
+test('进行中任务仅调整目标内部空格会更新版本，不强制复验', async () => {
   const { submit, read } = session()
   const { version } = await submit([
     { op: 'add', id: 'A', title: 'Export', goal: 'A B' },
@@ -107,5 +105,7 @@ test('进行中任务仅调整目标内部空格也须更新版本并标为复�
   assert.equal(next.version, version + 1)
   assert.equal(next.item.goal, 'A  B')
   assert.equal(next.item.status, 'in_progress')
-  assert.equal(next.item.reverify, true)
+  assert.equal(next.item.reverify, undefined)
+  await submit([{ op: 'complete', id: 'A' }])
+  assert.equal((await read('A')).item.status, 'completed')
 })

@@ -22,76 +22,48 @@ const opt = T.Optional,
   s = T.String,
   lines = () => T.Array(s()),
   id = s({ minLength: 1, maxLength: 160 })
-const item = T.Object({
-  id: opt(id),
-  text: opt(s()),
-  ref: opt(s({ description: 'Live decision ID (e.g. D1) instead of text.' })),
-})
-const items = () => opt(T.Array(T.Union([s(), item])))
-const section = T.Union([T.Literal('constraints'), T.Literal('suggestions'), T.Literal('acceptance')])
+// The same item shape appears in all three sections and in patches. Storage validates IDs and decision refs.
+const item = { id: opt(s({ minLength: 1 })), text: opt(s()), ref: opt(s()) }
+const items = () => opt(T.Array(T.Union([s(), T.Object(item)])))
+const section = s({ enum: ['constraints', 'suggestions', 'acceptance'] })
 const edits = T.Object({
   id,
   remove: opt(T.Boolean()),
   title: opt(s()),
   goal: opt(s()),
-  dependsOn: opt(T.Array(id, { description: 'Prerequisite task IDs. No cycles.' })),
-  baseHash: opt(s({ description: 'Current task detail hash.' })),
-  details: opt(T.Object({ constraints: items(), suggestions: items(), acceptance: items() }, {
-    description: 'Create or replace all details. Use strings or objects with text or ref.',
-  })),
-  detailPatch: opt(
-    T.Array(
-      T.Object({
-        ...item.properties,
-        op: T.Union(['add', 'replace', 'remove', 'move'].map((k) => T.Literal(k))),
-        section,
-        to: opt(section),
-      }, { description: 'Existing details only. Require id except on add, text or ref on add/replace, and to on move.' }),
-    ),
-  ),
+  dependsOn: opt(T.Array(id)),
+  baseHash: opt(s()),
+  details: opt(T.Object({ constraints: items(), suggestions: items(), acceptance: items() })),
+  detailPatch: opt(T.Array(T.Object({
+    ...item,
+    op: s({ enum: ['add', 'replace', 'remove', 'move'] }),
+    section,
+    to: opt(section),
+  }, { description: 'Use id except on add, text or ref to add/replace, to for move.' }))),
 })
 const params = T.Object({
-  status: T.Union([T.Literal('draft'), T.Literal('ready')]),
-  baseDraft: opt(s({ description: 'Current draft ID. If stale, the batch fails. Re-read before retrying.' })),
+  status: s({ enum: ['draft', 'ready'] }),
+  baseDraft: opt(s()),
   title: opt(s()),
   goal: opt(s()),
-  body: opt(s({ description: 'Markdown replacing all sections. Omit sections.' })),
-  sections: opt(
-    T.Array(T.Object({ id, title: opt(s()), body: opt(s()), refs: opt(lines()), remove: opt(T.Boolean()) }), {
-      description: 'S1 etc. Set title, Markdown body or refs (decision IDs). List all surviving IDs to reorder.',
-    }),
-  ),
+  body: opt(s()),
   constraints: opt(lines()),
   acceptance: opt(lines()),
   open: opt(lines()),
-  decisions: opt(
-    T.Array(T.Object({
-      id,
-      text: opt(s({ maxLength: 4000, description: 'Preserve internal spacing and line breaks.' })),
-      source: opt(s()),
-      ref: opt(id),
-      remove: opt(T.Boolean()),
-    }), {
-      description: 'D1 etc. Use standalone text or ref to another decision. Optional source records provenance.',
-    }),
-  ),
-  tasks: opt(T.Array(edits, {
-    description: 'New tasks need a title. Use details or detailPatch, with baseDraft or baseHash for existing details.',
-  })),
+  tasks: opt(T.Array(edits, { description: 'New tasks need id and title. Use details or detailPatch. ref names a decision.' })),
+  decisions: opt(T.Array(T.Object({
+    id,
+    text: opt(s({ maxLength: 4000 })),
+    source: opt(s()),
+    ref: opt(id),
+    remove: opt(T.Boolean()),
+  }), { description: 'D1 etc. Use text or ref to another decision.' })),
+  sections: opt(T.Array(T.Object({
+    id, title: opt(s()), body: opt(s()), refs: opt(lines()), remove: opt(T.Boolean()),
+  }), { description: 'S1 etc. Use instead of body. refs name decisions. List all to reorder.' })),
 })
 const readParams = T.Object({
-  view: opt(
-    T.Union([
-      T.Literal('index'),
-      T.Literal('plan'),
-      T.Literal('task'),
-      T.Literal('section'),
-      T.Literal('decision'),
-      T.Literal('ls'),
-      T.Literal('grep'),
-      T.Literal('find'),
-    ]),
-  ),
+  view: opt(s({ enum: ['index', 'plan', 'task', 'section', 'decision', 'ls', 'grep', 'find'] })),
   id: opt(id),
   taskId: opt(id),
   section: opt(section),
@@ -170,9 +142,9 @@ export function attachTools(
     exposure: 'model-only',
     executionMode: 'sequential',
     description:
-      'Save key decisions promptly. Keep draft for further discussion if requested. Otherwise proactively submit ready once actionable. ' +
-      'ready (review only) requires title, goal, body or sections, tasks, global and per-task acceptance, open: []. ' +
-      'Merge decisions, sections and tasks by id. Omit to keep, remove to delete. Other arrays replace.',
+      'Save key decisions promptly. Keep draft for further discussion if requested. Otherwise proactively submit ready for review ' +
+      'with title, goal, Markdown body or sections and no open questions. Tasks and acceptance optional. ' +
+      'Use latest baseDraft for edits, required for existing details. Merge by id, remove to delete. Body and unkeyed arrays replace.',
     renderCall: (args) => new Text(args.status === 'ready' ? '提交方案审阅' : '更新规划草案', 0, 0),
     renderResult,
     parameters: params,
@@ -224,13 +196,14 @@ export function attachTools(
       }
       if (view === 'task') {
         const t = p.tasks.find((t) => t.id === args.taskId)
-        if (!t?.detail) throw Error('Task details unavailable')
+        if (!t) throw Error('Task details unavailable')
+        if (!t.detail) return result({ id: t.id, title: t.title, goal: t.goal, dependsOn: t.dependsOn }, '无详细条目')
         const section = args.section as Section
         return result(readModelDetail(ctx, t.detail, section), readDetail(ctx, t.detail, section))
       }
       if (view === 'plan' || view === 'index') {
         const index = indexOfPlan(p)
-        const summary = ['方案 v' + p.revision + ' · ' + (p.title || '新计划'), p.goal,
+        const summary = [p.title || '新计划', p.goal,
           ...p.tasks.map((t) => t.id + ' ' + t.title), ...p.open.map((text) => '待确认 ' + text)]
         if (view === 'index') return result(index, summary.join('\n'))
         const body = markdownBody(p)

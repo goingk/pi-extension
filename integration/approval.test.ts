@@ -17,27 +17,27 @@ const read = async (a, opts = {}) => {
   const model = JSON.parse(result.content[0].text)
   const { details } = result
   assert.equal(model.version, details.version)
-  assert.equal(model.listId, details.listId)
   assert.equal(model.detailText, details.workText ?? details.detailText)
-  if (opts.ref || !details.listId) {
-    assert.equal(model.write, undefined)
-  } else {
-    assert.equal(model.write.tool, 'todo_update')
-    assert.equal(model.write.example.version, details.version)
-    if (model.item?.detail || model.items?.some(t => t.detail)) {
-      assert.match(model.write.detail, /section.*itemId.*move_detail/)
-    } else {
-      assert.equal(model.write.detail, undefined)
-    }
-  }
-  const summary = (t) => [t.id, t.status, (t.refs ?? []).map((r) => [r.ref, r.version, r.changedSections])]
+  assert.equal(model.write, undefined)
+  assert.equal(model.listId, undefined)
+  const summary = (t) => [t.id, t.status, t.title]
   assert.deepEqual(model.items?.map(summary), details.items?.map(summary))
-  for (const row of model.items ?? []) assert.equal(Object.hasOwn(row, 'ref'), false)
+  for (const row of model.items ?? []) {
+    assert.equal(row.ref, undefined)
+    assert.equal(row.refs, undefined)
+    assert.equal(row.participants, undefined)
+    assert.equal(row.evidence, undefined)
+  }
   if (details.item) {
     assert.equal(model.item.ref, details.item.ref)
     assert.deepEqual(summary(model.item), summary(details.item))
-    const evidence = details.item.evidence
-    assert.deepEqual(model.item.evidence, evidence && JSON.parse(JSON.stringify(evidence)))
+    const sources = row => row.refs?.map(({ ref, changedSections }) => [ref, changedSections])
+    assert.deepEqual(sources(model.item), sources(details.item))
+    for (const source of model.item.refs ?? []) assert.equal(source.version, undefined)
+    assert.equal(model.item.detail?.file, undefined)
+    assert.equal(model.item.detail?.hash, undefined)
+    const all = !opts.ref && (opts.detail || opts.section === 'all')
+    assert.equal(model.item.evidence?.text, all ? details.item.evidence?.text : undefined)
   }
   return details
 }
@@ -166,7 +166,8 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   )
   const done = await read(a)
   const evidence = done.items[0].evidence
-  assert.equal(evidence.versions[two], linked[0].version)
+  assert.equal(evidence.versions, undefined)
+  assert.equal((await read(a, { id: 'W1', section: 'all' })).item.evidence.text, '首次联调通过')
   await a.command('plan', 'revise')
   await a.tool('plan_submit', {
     status: 'ready',
@@ -199,12 +200,12 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   assert.match((await read(a, query)).workText, /新建议/)
   await update(
     a,
-    [{ op: 'complete', id: 'W1', evidence: '已核对新建议', verifiedVersions: { [two]: w.refs[0].version } }],
+    [{ op: 'complete', id: 'W1', evidence: '已核对新建议' }],
     after.version,
   )
   const verified = (await read(a, { id: 'W1', detail: true })).item.evidence
-  assert.deepEqual(verified.versions, evidence.versions)
-  assert.equal(verified.supplements[0].versions[two], w.refs[0].version)
+  assert.equal(verified.text, '已核对新建议')
+  assert.equal(verified.supplements, undefined)
   await a.command('plan', 'revise')
   await a.tool('plan_submit', {
     status: 'ready',
@@ -250,7 +251,7 @@ test('approval and publication fail or succeed together for offline readers', as
   assert.equal(resolveWork(offline.ctx, ref).globalGoal, 'Revised goal')
 })
 
-test('approved source changes require current reviews and a full atomic retry', async () => {
+test('approved source changes warn without blocking completion, invalid operations still roll back the whole batch', async () => {
   const a = await harness([planMode, todo])
   await a.command('plan', 'start')
   await a.tool('plan_submit', sample)
@@ -263,89 +264,75 @@ test('approved source changes require current reviews and a full atomic retry', 
     { op: 'add', id: 'B', title: '桌面端联调', refs: [one, two, three], dependsOn: ['A'] },
     { op: 'add', id: 'C', title: '下游', dependsOn: ['B'] },
   ])
-  const detail = (id) => read(a, { id, detail: true })
+  const detail = (id) => read(a, { id, section: 'all' })
   const original = await detail('A')
-  const initial = (await detail('B')).item.refs
-  const revise = async (tasks) => {
-    await a.command('plan', 'revise')
-    await a.tool('plan_submit', { status: 'ready', baseDraft: a.plan().draftId, tasks })
-    await a.command('plan', 'approve')
-    assert.equal(a.plan().status, 'saved')
-    await a.command('plan', 'implement')
-    assert.equal(a.plan().status, 'running')
-  }
-  const suggestion = (text) => ({
-    id: 'T2', detailPatch: [{ section: 'suggestions', op: 'add', text }],
+  await a.command('plan', 'revise')
+  await a.tool('plan_submit', {
+    status: 'ready', baseDraft: a.plan().draftId,
+    tasks: [
+      { id: 'T2', detailPatch: [{ section: 'suggestions', op: 'add', text: '优先复用' }] },
+      { id: 'T3', goal: '支持移动端', detailPatch: [{ section: 'acceptance', op: 'add', text: '移动端补充验收' }] },
+    ],
   })
-  await revise([
-    suggestion('首次调整'),
-    { id: 'T3', detailPatch: [{ section: 'acceptance', op: 'add', text: '移动端补充验收' }] },
-  ])
-  const batch = (fields = {}) => [
+  await a.command('plan', 'approve')
+  await a.command('plan', 'implement')
+  const before = await read(a)
+  assert.equal(before.version, version)
+  const [unchanged, second, third] = (await detail('B')).item.refs
+  assert.equal(unchanged.changedSections, undefined)
+  assert.deepEqual(second.changedSections, ['suggestions'])
+  assert.deepEqual(third.changedSections, ['summary', 'acceptance'])
+  assert.match((await read(a, { id: 'B', ref: two, section: 'suggestions' })).workText, /优先复用/)
+  assert.match((await read(a, { id: 'B', ref: three, section: 'acceptance' })).workText, /移动端补充验收/)
+  const batch = [
     { op: 'add_detail', id: 'A', section: 'acceptance', text: '本批条件' },
     { op: 'complete', id: 'A', evidence: '准备就绪' },
-    { op: 'complete', id: 'B', evidence: '桌面端通过', ...fields },
+    { op: 'complete', id: 'B' },
     { op: 'start', id: 'C' },
   ]
-  const conflict = async (fields = {}) => {
-    const before = await read(a)
-    const dir = storeDir(a.sm.getSessionId())
-    const filesBefore = readdirSync(dir).sort()
-    const [unchanged, second, third] = before.items[1].refs
-    assert.equal(unchanged.version, initial[0].version)
-    assert.notEqual(second.version, initial[1].version)
-    assert.notEqual(third.version, initial[2].version)
-    const expected = [
-      { id: 'B', ref: two, version: second.version, sections: ['suggestions'] },
-      { id: 'B', ref: three, version: third.version, sections: ['acceptance'] },
-    ]
-    let changes
-    await assert.rejects(update(a, batch(fields), version), (err) => {
-      assert.match(err.message, /^Review required /)
-      changes = JSON.parse(err.message.slice('Review required '.length))
-      assert.deepEqual(changes, expected)
-      return true
-    })
-    assert.deepEqual(await read(a), before)
-    assert.deepEqual(readdirSync(dir).sort(), filesBefore)
-    assert.deepEqual(await detail('A'), original)
-    assert.equal((await detail('B')).item.evidence, undefined)
-    assert.deepEqual(before.items.map((item) => item.status), ['pending', 'pending', 'pending'])
-    return changes
-  }
-  const [first, mobile] = await conflict()
-  const verified = { ref: two, version: first.version, evidence: '首次调整已核对' }
-  const excluded = { ref: three, version: mobile.version, reason: '变更仅适用于移动端' }
-  await conflict({ reviews: [verified] })
-  await conflict({ verifiedVersions: { [two]: initial[1].version, [three]: initial[2].version } })
-  assert.match((await read(a, { id: 'B', ref: three, section: 'acceptance' })).workText, /移动端补充验收/)
-  await revise([suggestion('再次调整')])
-  const [latest, sameMobile] = await conflict({ reviews: [verified, excluded] })
-  assert.notEqual(latest.version, first.version)
-  assert.deepEqual(sameMobile, mobile)
-  await conflict({ verifiedVersions: { [two]: first.version }, reviews: [excluded] })
-  const source = await read(a, { id: 'B', ref: two, section: 'suggestions' })
-  assert.match(source.workText, /首次调整[\s\S]*再次调整/)
-  const reviews = [{ ref: two, version: latest.version, evidence: '两项调整均已验证' }, excluded]
-  const receipt = await update(a, batch({ reviews }), version)
+  const dir = storeDir(a.sm.getSessionId())
+  const filesBefore = readdirSync(dir).sort()
+  await assert.rejects(update(a, batch, version - 1), /Stale version/)
+  await assert.rejects(update(a, [...batch, { op: 'start', id: 'missing' }], version), /Unknown task/)
+  assert.deepEqual(await read(a), before)
+  assert.deepEqual(await detail('A'), original)
+  assert.deepEqual(readdirSync(dir).sort(), filesBefore)
+
+  const receipt = await update(a, batch, version)
   assert.equal(receipt.version, version + 1)
   assert.deepEqual(receipt.applied.map((row) => row.id), ['A', 'A', 'B', 'C'])
   assert.deepEqual((await read(a)).items.map((item) => item.status), ['completed', 'completed', 'in_progress'])
-  const prepared = await detail('A')
-  assert.equal(prepared.detailText.match(/本批条件/g)?.length, 1)
-  assert.equal(prepared.item.evidence.text, '准备就绪')
-  const done = (await detail('B')).item
-  assert.equal(done.evidence.text, '桌面端通过')
-  assert.deepEqual(done.evidence.reviews, reviews)
-  assert.deepEqual(done.evidence.versions, { [one]: initial[0].version, [two]: latest.version })
-  assert.ok(done.refs.every((r) => r.changedSections === undefined))
-  const summary = await a.tool('todo_read')
-  assert.doesNotMatch(summary.content[0].text, /变更仅适用于移动端|两项调整均已验证|本批条件/)
-  assert.doesNotMatch((receipt.warnings ?? []).join(' '), /Changed /)
-  await update(a, [{ op: 'complete', id: 'B', evidence: '补充桌面端记录' }])
-  const supplemented = (await detail('B')).item.evidence
-  assert.deepEqual(supplemented.reviews, reviews)
-  assert.deepEqual(supplemented.supplements[0].versions, done.evidence.versions)
+  assert.equal((await detail('A')).detailText.match(/本批条件/g)?.length, 1)
+  assert.equal((await detail('A')).item.evidence.text, '准备就绪')
+  assert.equal((await detail('B')).item.evidence, undefined)
+  assert.ok(receipt.warnings.includes('Changed ' + two + ' suggestions'))
+  assert.ok(receipt.warnings.includes('Changed ' + three + ' summary,acceptance'))
+  const summary = JSON.parse((await a.tool('todo_read')).content[0].text)
+  assert.equal(summary.items[1].warningCount, 2)
+  assert.doesNotMatch(JSON.stringify(summary), /优先复用|准备就绪|本批条件|work:/)
+  assert.deepEqual(a.errors(), [])
+})
+
+test('a short approved plan needs no task list and retains its body when a bare work item is added', async () => {
+  const a = await harness([planMode, todo])
+  await a.command('plan', 'start')
+  const input = { status: 'ready', title: '兼容修复', goal: '恢复启动', body: '仅针对 Windows 修改入口。' }
+  await a.tool('plan_submit', input)
+  await a.command('plan', 'approve')
+  await a.command('plan', 'implement')
+  const first = (await a.fire('before_agent_start'))[0].message
+  assert.equal(JSON.parse(first.content.split('\n')[1]).body, input.body)
+  a.append(first)
+  await a.command('plan', 'revise')
+  await a.tool('plan_submit', {
+    baseDraft: a.plan().draftId, status: 'ready', tasks: [{ id: 'A', title: '检查入口', goal: '能正常启动' }],
+  })
+  await a.command('plan', 'approve')
+  await a.command('plan', 'implement')
+  const second = JSON.parse((await a.fire('before_agent_start'))[0].message.content.split('\n')[1])
+  assert.equal(second.body, input.body)
+  assert.equal(second.tasks[0].goal, '能正常启动')
+  assert.equal((await read(a)).listId, null)
   assert.deepEqual(a.errors(), [])
 })
 

@@ -1,4 +1,5 @@
 import { test, after } from 'node:test'
+import { Check } from 'typebox/value'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -555,4 +556,134 @@ test('legacy placeholder is hidden until explicitly named without rewriting the 
   const approved = { ...legacy, status: 'saved', approved: true, approvalId: 'old' }
   assert.equal(indexOfPlan(approved).title, '新计划')
   assert.equal(indexOfPlan(revise(approved)).title, '新计划')
+})
+
+const shortPlan = { status: 'ready', title: '说明', goal: '明确入口', body: '在首页标注入口。' }
+
+test('Markdown alone can reach approval and launch without placeholder tasks or acceptance', async () => {
+  const { command, run, fire, changes, ctx, tools } = runtime()
+  const { name, description, parameters } = tools.plan_submit
+  assert.ok(JSON.stringify({ name, description, parameters }).length <= 3035)
+  assert.ok(Check(parameters, shortPlan) && Check(parameters, plan))
+  assert.ok(!Check(parameters, { ...shortPlan, status: 'execute' }))
+  await command('start')
+  for (const field of ['title', 'goal', 'body']) {
+    const input = { ...shortPlan }
+    delete input[field]
+    await assert.rejects(run('plan_submit', input), /requires title, goal and body/)
+  }
+  await assert.rejects(run('plan_submit', { ...shortPlan, open: ['待定'] }), /open questions/)
+  await run('plan_submit', shortPlan)
+  await command('approve')
+  assert.ok(fire('tool_call', { toolName: 'write' }).block)
+  await command('implement')
+  assert.equal(changes.length, 0)
+  const index = JSON.parse(fire('before_agent_start').message.content.split('\n')[1])
+  assert.equal(index.body, shortPlan.body)
+  assert.deepEqual(index.tasks, [])
+  assert.doesNotMatch(toMarkdown(ctx, loadState(ctx, PLAN), true), /任务与依赖|验收条件/)
+})
+
+test('optional detail keeps checksum, dependency and draft guards without requiring acceptance', async () => {
+  const { command, run, ctx } = runtime()
+  await command('start')
+  const tasks = [
+    { id: 'A', title: 'A' },
+    { id: 'B', title: 'B', dependsOn: ['A'], details: { constraints: ['保留'] } },
+  ]
+  await run('plan_submit', { ...shortPlan, tasks })
+  const index = await run('plan_read')
+  assert.equal(index.draftId, undefined)
+  assert.deepEqual(index.tasks[1].detail, { counts: { constraints: 1, suggestions: 0, acceptance: 0 }, refs: [] })
+  assert.equal((await run('plan_read', { view: 'task', taskId: 'A' })).title, 'A')
+  const change = { status: 'ready', tasks: [{ id: 'B', detailPatch: [{ section: 'constraints', op: 'add', text: '补充' }] }] }
+  await assert.rejects(run('plan_submit', change), /baseDraft/)
+  await run('plan_submit', { ...change, baseDraft: index.baseDraft })
+  await assert.rejects(run('plan_submit', { ...change, baseDraft: index.baseDraft }), /Stale draft/)
+  await assert.rejects(run('plan_submit', { status: 'ready', tasks: [{ id: 'A', remove: true }] }), /dependency not found/)
+  await assert.rejects(run('plan_submit', { status: 'ready', tasks: [{ id: 'B', remove: true, baseHash: 'old' }] }), /Stale details/)
+  await command('approve')
+  writeFileSync(detailPath(ctx, loadState(ctx, PLAN).tasks[1].detail), 'tampered')
+  await assert.rejects(command('implement'), /校验失败/)
+  assert.equal(loadState(ctx, PLAN).status, 'saved')
+})
+
+test('compact detail declarations still reject invalid IDs and decision references before saving', async () => {
+  const { command, run } = runtime()
+  await command('start')
+  const { baseDraft } = await run('plan_read')
+  for (const item of [{ id: 'C'.repeat(161), text: 'too long' }, { ref: 'D'.repeat(161) }]) {
+    const tasks = [{ id: 'A', title: 'Edit', details: { constraints: [item] } }]
+    await assert.rejects(run('plan_submit', { ...shortPlan, tasks }), /item ID|Reference unavailable/)
+    assert.equal((await run('plan_read')).baseDraft, baseDraft)
+  }
+})
+
+test('an empty task detail snapshot keeps the shared body and decisions in the launch note', async () => {
+  const { command, run, fire } = runtime()
+  const decisions = [{ id: 'D1', text: '仅修改文档' }]
+  const tasks = [
+    { id: 'A', title: 'Add link', details: { constraints: ['Keep existing links'] } },
+    { id: 'B', title: 'Check link', details: { acceptance: [] }, dependsOn: ['A'] },
+  ]
+  await command('start')
+  await run('plan_submit', { ...shortPlan, tasks, decisions })
+  await command('approve')
+  await command('implement')
+  const index = JSON.parse(fire('before_agent_start').message.content.split('\n')[1])
+  assert.equal(index.body, shortPlan.body)
+  assert.deepEqual(index.decisions, decisions)
+  assert.deepEqual(index.tasks[1].dependsOn, ['A'])
+})
+
+test('an oversized standalone body directs the model to retrieve it or pause if the reader is unavailable', async () => {
+  const { command, run, names, fire } = runtime()
+  const body = 'Do not truncate this requirement. '.repeat(120).trim()
+  await command('start')
+  await run('plan_submit', { ...shortPlan, body })
+  await command('approve')
+  assert.equal((await run('plan_read', { view: 'plan' })).body, body)
+  names.splice(names.indexOf('plan_read'), 1)
+  await command('implement')
+  const note = fire('before_agent_start').message.content
+  assert.ok(note.length < 3000)
+  const overview = JSON.parse(note.split('\n')[1])
+  assert.equal(overview.taskCount, 0)
+  assert.equal(overview.body, undefined)
+  assert.match(overview.next, /plan_read.*unavailable.*pause/)
+  assert.doesNotMatch(overview.next, /taskId/)
+})
+
+test('large launch notes are bounded, complete or explicit about retrieval, and deduplicated after compaction', async () => {
+  const tasks = Array.from({ length: 100 }, (_, i) => ({ id: 'T' + i, title: 'task ' + i }))
+  for (const constraints of [['保留'], ['x'.repeat(1500), 'y'.repeat(1500)]]) {
+    const { command, run, sm, fire } = runtime()
+    await command('start')
+    await run('plan_submit', { ...shortPlan, tasks, constraints, acceptance: ['验收'] })
+    await command('approve')
+    await command('implement')
+    const note = fire('before_agent_start').message
+    assert.ok(note.content.length < 3000)
+    const summary = JSON.parse(note.content.split('\n')[1])
+    assert.equal(summary.taskCount, 100)
+    assert.equal(summary.independentTaskCount, 100)
+    assert.match(summary.next, /plan_read/)
+    assert.equal(summary.tasks, undefined)
+    if (constraints.length === 1) {
+      assert.deepEqual(summary.constraints, constraints)
+      assert.deepEqual(summary.acceptance, ['验收'])
+      assert.equal(summary.body, shortPlan.body)
+      assert.equal(summary.sampleIndependentTasks.length, 3)
+    } else assert.equal(summary.constraints, undefined)
+    const index = await run('plan_read')
+    assert.deepEqual(index.constraints, constraints)
+    assert.ok(index.tasks.every((t) => t.ref))
+    sm.appendCustomMessageEntry(note.customType, note.content, false, note.details)
+    assert.equal(fire('before_agent_start'), undefined)
+    sm.appendMessage({ role: 'user', content: '继续', timestamp: Date.now() })
+    sm.appendCompaction('摘要', sm.getLeafId(), 100)
+    fire('session_compact')
+    assert.equal(sm.buildSessionProjection().messages.at(-1).content, note.content)
+    assert.equal(fire('before_agent_start'), undefined)
+  }
 })

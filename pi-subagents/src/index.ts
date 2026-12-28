@@ -132,7 +132,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'list_agents',
     label: '查看子任务',
     description:
-      'List roles, limits and branch tasks, or get a full report by id.',
+      'List role and task summaries with limits, or get a full report by id and optional run.',
     parameters: Type.Object(
       { id: Type.Optional(id), run: Type.Optional(Type.Integer({ minimum: 1, description: 'Run number for id. Defaults to latest.' })) },
       strict,
@@ -155,7 +155,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'wait_agent',
     label: '等待子任务',
     description:
-      'Wait for reports from current runs. Cancelling the wait leaves tasks running.',
+      'Wait for current runs. Reports over 4000 characters are truncated. Cancelling the wait leaves tasks running.',
     parameters: Type.Object(
       {
         ids: Type.Array(id, { minItems: 1, description: 'Subtasks to wait for.' }),

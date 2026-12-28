@@ -19,16 +19,13 @@ const ERRORS: Record<string, string> = {
   'Inherited dependency cycle': '任务继承的依赖形成循环',
   'Dependency cycle': '任务依赖形成循环',
   'Invalid goal': '任务目标格式无效',
-  'Invalid evidence': '验收证据格式无效',
+  'Invalid evidence': '完成结果格式无效',
   'Dependency limit 300': '任务依赖数量过多',
   'Invalid dependency id': '依赖编号无效',
   'Reopen before completing': '已取消的任务不能直接完成，请先重新打开',
   'Unblock or reopen': '请先解除阻塞或重新打开任务',
   'Incomplete dependencies for': '依赖未完成',
   'Open subtasks for': '仍有未完成子任务，不能完成',
-  'Missing evidence': '本次验收必须提供独立验收证据 evidence',
-  'Reverification needs version and new evidence': '修订后完成须携当前版本号 version 与新验收证据',
-  'Reverification needs fresh evidence': '旧验收证据不能用于当前修订，请提供本次复验结果',
   'Cannot start': '当前状态不能开始',
   'Cancelled parent': '上级任务已取消',
   'Blocked parent': '上级任务已阻塞',
@@ -59,8 +56,6 @@ const ERRORS: Record<string, string> = {
   'Stale version, current v': '待办版本已变化，当前版本为 v',
   'Missing version, current v': '缺少版本号，当前版本为 v',
   'Invalid change': '变更格式无效',
-  'Reviews and verifiedVersions require complete': '仅完成任务时可提交复核结果',
-  'Reviews and verifiedVersions require evidence': '提交复核结果时需要验收证据',
   'refs require add or update': 'refs 仅用于 add/update',
   'Task id exists': '任务编号已存在',
   'Reopen parent': '请先重新打开上级任务',
@@ -89,7 +84,6 @@ const ERRORS: Record<string, string> = {
   'Cancel before removing': '请先取消后再移除任务',
   'Remove subtasks first': '请先移除子任务，不能移除',
   'Dependent tasks': '仍有任务依赖它，不能移除',
-  'Reverify active edits separately': '修订执行中的任务后请单独复验',
   'Unsupported operation': '不支持的待办操作',
   'Text cannot be empty': '内容不能为空',
   'Invalid session ID': '会话编号无效',
@@ -105,10 +99,6 @@ const ERRORS: Record<string, string> = {
   'Invalid detail': '详情校验失败',
   'Invalid title': '标题无效',
   'Invalid reason': '原因无效',
-  'Invalid or duplicate review': '复核结果无效或重复',
-  'Stale review': '复核版本已过期',
-  'Sources changed during submission': '提交时来源已变化，请重新复核',
-  'Expected nonempty reviews': '复核结果不能为空',
   'Expected work refs': '关联引用格式无效',
   'Use dependsOn for local tasks': '清单内部依赖请用 dependsOn',
 }
@@ -121,13 +111,6 @@ export function errorZh(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error)
   const at = text.match(/^Change (\d+(?:-\d+)?)(?: \(([^)]+)\))?: ([\s\S]*)$/)
   if (at) return '第 ' + at[1] + ' 项变更' + (at[2] ? '（' + safeText(at[2]) + '）' : '') + '，' + errorZh(at[3])
-  if (text.startsWith('Review required ')) {
-    try {
-      const rows = JSON.parse(text.slice('Review required '.length))
-      return '来源已变化，整批未保存。请逐项复核后重新提交全部变更。\n' +
-        rows.map((r: any) => safeText([r.id, r.ref, r.version, categories(r.sections.join(','))].join(' · '))).join('\n')
-    } catch { return '来源已变化，请重新复核。' }
-  }
   if (text.startsWith('Invalid arguments: ')) return ERRORS['Invalid arguments']
   const mismatch = text.match(/^Status mismatch: expected (pending|in_progress|blocked), current (pending|in_progress|blocked)$/)
   if (mismatch)
@@ -141,7 +124,6 @@ export function errorZh(error: unknown): string {
   if (length) return '内容不能为空，最多 ' + length[1] + ' 个字符'
   if (text.startsWith('Cyclic work reference ')) return '工作引用形成循环'
   if (/^Detail file missing|^Detail checksum mismatch/.test(text)) return '详情文件缺失或校验失败，请恢复原文件。'
-  if (/verifiedVersions/.test(text)) return '验收版本无效，请核对引用和版本。'
   if (/work ref|source|removed/i.test(text)) return '关联来源不可用，请核对当前分支中的引用。'
   if (/detail|section|file/i.test(text)) return '详情无效或文件不可用，请核对详情。'
   return '待办操作失败，请核对参数和当前清单。'
@@ -149,8 +131,8 @@ export function errorZh(error: unknown): string {
 
 export function warningZh(value: string) {
   if (value.startsWith('Changed ')) {
-    const [, ref, version, keys] = value.split(' ')
-    return ref + ' 版本变化 ' + version + ' · ' + categories(keys)
+    const [, ref, keys] = value.split(' ')
+    return ref + ' 版本变化 · ' + categories(keys)
   }
   return value.replace(/^Active participants /, '参与者仍活跃：')
     .replace(/^Offline snapshot /, '来源离线，使用当前分支快照 ')
@@ -189,14 +171,11 @@ export function safeText(value: unknown, max = 160): string {
 }
 
 export function taskStatusLabel(task: Task): string {
-  if (task.status === 'pending' && task.reverify) return '待复验'
   if (task.status === 'pending' && task.takeover) return '待接手'
-  if (task.status === 'in_progress' && task.reverify) return '执行中 · 待复验'
   return STATUS_LABEL[task.status] ?? safeText(task.status, 16)
 }
 
 export function taskIcon(task: Task): string {
-  if (task.status === 'pending' && task.reverify) return '↻'
   if (task.status === 'pending' && task.takeover) return '↩'
   return STATUS_ICON[task.status] ?? '·'
 }
@@ -282,7 +261,7 @@ export function treeEntries(tasks: readonly Task[], opts: TreeOptions = {}): Tre
     const label = taskStatusLabel(task)
     let line = `${taskIcon(task)} ${safeText(task.id, 40)} ${safeText(task.title, 80)} · ${label}`
     if (task.status === 'blocked' && task.blockReason) line += '（' + safeText(task.blockReason, 40) + '）'
-    if (task.evidence && task.status === 'completed') line += ` · 证据 v${task.evidence.version}`
+    if (task.evidence) line += ` · ${task.status === 'completed' ? '结果' : '上次结果'} v${task.evidence.version}`
     const foldHere =
       !!opts.fold &&
       kids.length > 0 &&
@@ -441,7 +420,7 @@ export function renderReadText(result: ReadSummary): string {
       )
     if (t.evidence)
       out.push(
-        `验收证据：v${t.evidence.version}${t.evidence.text ? ' · ' + safeText(t.evidence.text, 200) : '（使用 section: "all" 读取正文）'}`,
+        `${t.status === 'completed' ? '完成结果' : '上次结果'}：v${t.evidence.version}${t.evidence.text ? ' · ' + safeText(t.evidence.text, 200) : '（使用 section: "all" 读取正文）'}`,
       )
     for (const entry of [t.evidence, ...(t.evidence?.supplements ?? [])]) {
       if (!entry) continue

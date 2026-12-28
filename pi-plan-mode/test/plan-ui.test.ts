@@ -275,12 +275,12 @@ test('TUI task details load lazily, cache, and scroll horizontally with wide cha
   const longLine = '前缀ABC🙂中文测试'.repeat(28) + '-END_MARKER'
   const plan = planFixture({ decisions: [] })
   const harness = createTuiHarness(plan, {
-    detail: (id) => `## 详细说明\n${longLine}\n第二行`,
+    detail: (id) => `## 详细说明\n${longLine}\n${'内容行\n'.repeat(8)}末行`,
   })
   assert.deepEqual(harness.detailCalls, [])
 
-  // goal, body, decisions, tasks, task T1
-  press(harness, 'down', 4)
+  // goal, body, tasks, task T1
+  press(harness, 'down', 3)
   press(harness, 'enter')
   assert.deepEqual(harness.detailCalls, ['T1'])
   let lines = render(harness)
@@ -288,12 +288,12 @@ test('TUI task details load lazily, cache, and scroll horizontally with wide cha
   assert.ok(lines.every((line) => visibleWidth(line) <= 80))
   assert.match(text, /计划审阅 \/ 任务详情/)
   assert.match(text, /前缀ABC/)
-  assert.equal(text.includes('第二行'), false, 'overflowing detail line starts below the viewport')
+  assert.equal(text.includes('末行'), false, 'overflowing detail line starts below the viewport')
 
   press(harness, 'end')
   lines = render(harness)
   text = plain(lines)
-  assert.ok(text.includes('第二行'))
+  assert.ok(text.includes('末行'))
   assert.match(text, /列 1-/)
 
   press(harness, 'right')
@@ -1064,4 +1064,20 @@ test('shared panel state is isolated by the actual UI instance across bundles', 
 
   bundleA.updatePanel(second.ctx, 'todo', [])
   assert.equal(second.tui.layoutRoot, second.originalRoot)
+})
+
+test('short plans skip empty review sections in TUI and RPC', async () => {
+  const plan = planFixture({ decisions: [], tasks: [], changes: [], acceptance: [] })
+  const tui = createTuiHarness(plan)
+  const text = plain(render(tui))
+  assert.doesNotMatch(text, /关键决策|任务 \(0\)|变更摘要|验收标准/)
+  assert.match(text, /批准并仅保存/)
+  press(tui, 'escape')
+  assert.equal(await withTimeout(tui.resultPromise), 'back')
+
+  const rpc = createRpcCtx(({ options }) => options?.includes('下一页') ? '下一页' : '返回')
+  assert.equal(await review(rpc.ctx, plan, () => ''), 'back')
+  assert.equal(rpc.calls.length, 2)
+  assert.match(rpc.calls[1].title!, /计划正文/)
+  assert.doesNotMatch(JSON.stringify(rpc.calls), /打开任务|打开决策|验收标准/)
 })

@@ -1,7 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { detailPath, labels, readDetail, sections, type Section } from './common/storage.ts'
 import { applyChanges, ensureTodo, listHistory, refreshPanel, type TodoCtx } from './core.ts'
-import { changesFor } from './reviews.ts'
 import { errorZh, warningZh, detailCountsText, progressStats, safeText, taskStatusLabel, treeEntries } from './render.ts'
 import type { ChangeResult, TaskChange } from './types.ts'
 
@@ -184,8 +183,14 @@ async function taskMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Pr
       add('开始执行', async () => {
         notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'start', id }]))
       })
-    if (!terminal) add('完成任务（需验收）', () => completeViaMenu(pi, ctx, id))
-    if (task.status === 'completed') add('补充验收证据', () => completeViaMenu(pi, ctx, id))
+    if (!terminal) add('完成任务', async () => {
+      notifyUpdate(ctx, applyChanges(pi, ctx, { version: state.version, changes: [{ op: 'complete', id }] }))
+    })
+    if (task.status === 'completed') add('更新完成结果', async () => {
+      const evidence = await prompt(ctx, '更新完成结果', '输入新结果（留空取消）')
+      if (!evidence) return
+      notifyUpdate(ctx, applyChanges(pi, ctx, { version: state.version, changes: [{ op: 'complete', id, evidence }] }))
+    })
     if (task.status === 'blocked')
       add('解除阻塞', async () => {
         notifyUpdate(ctx, mutate(pi, ctx, [{ op: 'unblock', id }]))
@@ -234,37 +239,6 @@ async function taskMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Pr
     const action = opts.find((o) => o.label === sel)
     if (action) await safeRun(ctx, action.run)
   }
-}
-
-async function completeViaMenu(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Promise<void> {
-  const state = ensureTodo(pi, ctx as TodoCtx)
-  const task = state.active?.tasks.find((t) => t.id === id)
-  if (!task) return
-  const reviews: NonNullable<TaskChange['reviews']> = []
-  if (task.status !== 'completed') {
-    for (const { ref, version, sections } of changesFor(ctx, task)) {
-      const names = sections.map((k) => labels[k as Section] ?? '摘要或关联').join('、')
-      const answer = await ctx.ui.select('来源已变化 · ' + ref + ' · ' + version + ' · ' + names,
-        ['已验证', '不适用', BACK])
-      if (!answer || answer === BACK) return
-      const value = await prompt(ctx, answer === '已验证' ? '该来源的验证证据' : '不适用的理由', '留空取消')
-      if (!value) return
-      reviews.push(answer === '已验证' ? { ref, version, evidence: value } : { ref, version, reason: value })
-    }
-  }
-  let evidence: string | undefined
-  if (task.refs?.length || task.reverify || task.status === 'completed') {
-    evidence = await prompt(ctx, '独立验收证据（必填）', '写明已验证的结果与依据（留空取消）')
-    if (!evidence) {
-      notify(ctx, '本次验收必须填写独立验收证据。', 'warning')
-      return
-    }
-  }
-  const r = applyChanges(pi, ctx, {
-    version: state.version,
-    changes: [{ op: 'complete', id, evidence, ...(reviews.length ? { reviews } : {}) }],
-  })
-  notifyUpdate(ctx, r)
 }
 
 async function viewDetail(pi: ExtensionAPI, ctx: ExtensionContext, id: string): Promise<void> {
@@ -398,7 +372,7 @@ async function doneFlow(pi: ExtensionAPI, ctx: ExtensionContext, arg: string): P
   }
   const task = list.tasks.find((t) => t.id === id)
   if (!task) throw Error('Unknown task: ' + safeText(id, 40))
-  await completeViaMenu(pi, ctx, task.id)
+  notifyUpdate(ctx, applyChanges(pi, ctx, { version: state.version, changes: [{ op: 'complete', id }] }))
 }
 
 async function historyFlow(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {

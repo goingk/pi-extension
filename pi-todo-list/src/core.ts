@@ -1,5 +1,4 @@
-import { changesFor, ReviewRequired, reviewSources, type ReviewCheck } from './reviews.ts'
-import { describeWork, listSnapshot, refEditor, rememberSources, taskRef } from './links.ts'
+import { describeWork, listSnapshot, refEditor, taskRef } from './links.ts'
 import { publishGroups, readWork, resolveWork } from './work-refs.ts'
 import { randomUUID } from 'node:crypto'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
@@ -325,25 +324,18 @@ function detailError(ctx: TodoCtx, task: Task, allowStaged: boolean): string | u
   }
 }
 
-function recordEvidence(
-  ctx: TodoCtx,
-  state: TodoState,
-  task: Task,
-  text: string,
-  change: TaskChange,
-  checks: ReviewCheck[],
-) {
-  const previous = task.baseline
-  const entry = {
-    text,
-    version: state.version,
-    taskVersion: task.scopeRevision ?? task.revision ?? 1,
-    at: now(),
-    ...reviewSources(ctx, task, change, checks),
+function replaceEvidence(state: TodoState, task: Task, text: string | undefined, version: number | undefined) {
+  // A reopened task retains its last result until completion replaces or clears it.
+  if (task.evidence && version === undefined) throw Error('Missing version, current v' + state.version)
+  if (!text) {
+    delete task.evidence
+    return
   }
-  rememberSources(task, previous)
-  if (task.evidence) (task.evidence.supplements ??= []).push(entry)
-  else task.evidence = entry
+  task.evidence = {
+    text,
+    version: state.version + 1,
+    at: now(),
+  }
 }
 
 function completeOnTask(
@@ -351,14 +343,13 @@ function completeOnTask(
   state: TodoState,
   task: Task,
   change: TaskChange,
-  checks: ReviewCheck[],
   versionProvided: number | undefined,
   detailIds: ReadonlyMap<string, Set<string>>,
 ): boolean {
   if (task.status === 'completed') {
     const text = cleanEvidence(change.evidence)
     if (!text) return false
-    recordEvidence(ctx, state, task, text, change, checks)
+    replaceEvidence(state, task, text, versionProvided)
     task.updatedAt = now()
     return true
   }
@@ -377,29 +368,11 @@ function completeOnTask(
   )
   if (activeKids.length)
     throw Error('Open subtasks for: ' + task.id + ' - ' + activeKids.map((t) => t.id).join(', '))
-  const evidenceText = cleanEvidence(change.evidence)
-  if (task.refs?.length || task.reverify) {
-    if (!evidenceText) {
-      const changes = changesFor(ctx, task)
-      if (changes.length) throw new ReviewRequired(changes)
-      throw Error('Missing evidence: ' + task.id)
-    }
-    if (task.reverify && versionProvided === undefined)
-      throw Error('Reverification needs version and new evidence: ' + task.id)
-    if (
-      task.reverify &&
-      [task.evidence, ...(task.evidence?.supplements ?? [])].some(
-        (e) => e?.text.replace(/\s+/g, ' ') === evidenceText.replace(/\s+/g, ' '),
-      )
-    )
-      throw Error('Reverification needs fresh evidence')
-  }
+  replaceEvidence(state, task, cleanEvidence(change.evidence), versionProvided)
   const at = now()
-  if (evidenceText) recordEvidence(ctx, state, task, evidenceText, change, checks)
   task.status = 'completed'
   task.completedAt = at
   task.updatedAt = at
-  task.reverify = false
   task.takeover = false
   delete task.agentId
   delete task.blockReason
@@ -553,7 +526,6 @@ function taskSummary(
     ...(task.goal ? { goal: task.goal } : {}),
     ...(task.blockReason ? { blockReason: task.blockReason } : {}),
     ...(task.takeover ? { takeover: true } : {}),
-    ...(task.reverify ? { reverify: true } : {}),
   }
   if (task.detail) {
     out.detail = {
@@ -574,7 +546,7 @@ function taskSummary(
   if (task.evidence) {
     out.evidence = {
       version: task.evidence.version,
-      taskVersion: task.evidence.taskVersion,
+      ...(task.evidence.taskVersion !== undefined ? { taskVersion: task.evidence.taskVersion } : {}),
       versions: task.evidence.versions,
       ...(includeEvidence ? { reviews: task.evidence.reviews, supplements: task.evidence.supplements } : {}),
       at: task.evidence.at,
@@ -791,7 +763,7 @@ export function applyChanges(pi: ExtensionAPI, ctx: TodoCtx, input: UpdateInput)
       return prepareChanges(ctx, state, input, position)
     } catch (error) {
       const change = input.changes[position.index]
-      if (!change || !(error instanceof Error) || error instanceof ReviewRequired) throw error
+      if (!change || !(error instanceof Error)) throw error
       const task = typeof change.id === 'string' ? ' (' + safeId(change.id) + ')' : ''
       throw new Error('Change ' + (position.index + 1) + task + ': ' + error.message, { cause: error })
     }
@@ -825,10 +797,8 @@ export function applyChanges(pi: ExtensionAPI, ctx: TodoCtx, input: UpdateInput)
 }
 
 function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, position: { index: number }) {
-  const checks: ReviewCheck[] = []
   // Stable across archive/restore, which clones task objects.
   const detailIds = new Map<string, Set<string>>()
-  const revisedInProgress = new Set<string>()
   const local = new Set<string>()
   const rememberList = (list: TodoList) => {
     for (const task of list.tasks) local.add(taskRef(list, task))
@@ -855,11 +825,6 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       throw Error('detail is only allowed on add. Use detailPatch for updates')
     if (change.detailPatch !== undefined && op !== 'update')
       throw Error('detailPatch requires update')
-    if (change.verifiedVersions !== undefined || change.reviews !== undefined) {
-      if (op !== 'complete')
-        throw Error('Reviews and verifiedVersions require complete')
-      if (!cleanEvidence(change.evidence)) throw Error('Reviews and verifiedVersions require evidence')
-    }
     if (change.refs !== undefined && op !== 'add' && op !== 'update') throw Error('refs require add or update')
     if (op === 'add') {
       const list = ensureActive(state)
@@ -1016,8 +981,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         extendImpact(list.tasks, impacted)
         for (const item of list.tasks) {
           if (!impacted.has(item.id)) continue
-          if (item.status === 'in_progress') revisedInProgress.add(taskRef(list, item))
-          markReverify(item, now())
+          reviseScope(item, now())
         }
       }
       applied.push({
@@ -1042,10 +1006,8 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       continue
     }
     const task = requireTask(list, change.id)
-    if (op === 'complete' && revisedInProgress.has(taskRef(list, task)))
-      throw Error('Reverify active edits separately')
     if (op === 'complete') {
-      const did = completeOnTask(ctx, state, task, change, checks, versionProvided, detailIds)
+      const did = completeOnTask(ctx, state, task, change, versionProvided, detailIds)
       // Later operations can switch lists or reuse this display id.
       applied.push({ op, id: task.id, status: task.status, completion: { list, task: { ...task } } })
       changed ||= did
@@ -1098,8 +1060,6 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
     throw Error('Unsupported operation: ' + String(op))
   }
   position.index = -1
-  const outstanding = checks.flatMap((check) => check(local))
-  if (outstanding.length) throw new ReviewRequired(outstanding)
   return { applied, changed }
 }
 
@@ -1113,28 +1073,15 @@ function extendImpact(tasks: readonly Task[], ids: Set<string>) {
     }
 }
 
-function markReverify(task: Task, at: number): void {
-  // A scope change invalidates earlier exclusions, but the evidence keeps their reasons.
-  if (task.baseline) {
-    const previous = task.baseline
-    task.baseline = Object.fromEntries(Object.entries(previous).filter(([, source]) => !source.inapplicable))
-    rememberSources(task, previous)
-  }
+function reviseScope(task: Task, at: number): void {
   task.scopeRevision = (task.scopeRevision ?? task.revision ?? 1) + 1
   task.revision = (task.revision ?? 0) + 1
   task.updatedAt = at
   if (task.status === 'completed') {
-    // 保留旧 evidence 作为历史记录，但旧证据不足以直接完成；重新完成须携带新证据与当前版本号。
     task.status = 'pending'
-    task.reverify = true
     delete task.completedAt
     delete task.agentId
     delete task.blockReason
     task.takeover = false
-  } else if (task.status === 'in_progress') {
-    // 运行中的任务保持执行；验收前仍需按新版补充证据。
-    task.reverify = true
-  } else {
-    if (task.evidence || task.report || task.takeover) task.reverify = true
   }
 }

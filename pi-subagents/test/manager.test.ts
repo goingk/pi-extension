@@ -489,7 +489,7 @@ test('partial delivery of consecutive revisions only advances acknowledged sourc
   assert.equal(jobs.length, 1)
 })
 
-test('automatic report marks only truncated previews and preserves full text', async t => {
+test('automatic and wait reports share bounded previews, with full text in detail and UI', async t => {
   const { m, jobs, reports } = fixture(t, false)
   const exact = '文'.repeat(4000)
   const long = exact.slice(1) + '🌏原文'
@@ -508,5 +508,42 @@ test('automatic report marks only truncated previews and preserves full text', a
   assert.equal(first.report, exact)
   assert.equal(second.truncated, true)
   assert.equal(second.report, exact.slice(1))
-  assert.deepEqual((await m.wait([a.id, b.id])).results.map(r => r.result), [exact, long])
+  const { results } = await m.wait([a.id, b.id])
+  assert.deepEqual(results, [first, second].map(({ report, ...row }) => ({ ...row, result: report })))
+  const detail = m.inspect(b.id, 1)
+  assert.ok('result' in detail)
+  assert.equal(detail.result, long)
+  assert.equal(m.list().find(r => r.id === b.id)!.result, long)
+})
+
+test('overview omits runtime details, preserves failure context and keeps full errors on demand', async t => {
+  const { m, jobs, reports } = fixture(t, false)
+  const task = '文'.repeat(158) + '🌏详细任务'
+  const error = 'Runner failed: ' + 'x'.repeat(4100)
+  const { id } = m.spawn('Explorer', task)
+  await tick()
+  const overview = m.inspect()
+  assert.ok('tasks' in overview)
+  assert.deepEqual(overview.tasks, [{ id, run: 1, state: 'running', role: 'Explorer', task: '文'.repeat(158) + '…' }])
+  assert.deepEqual(overview.concurrency, m.settings().concurrency)
+  const explorer = overview.roles.find(r => r.name === 'Explorer')
+  assert.ok(explorer?.description)
+  assert.deepEqual(explorer.tools, jobs[0].o.role.tools)
+  assert.equal(explorer.model, jobs[0].o.role.model)
+  assert.equal(explorer.thinking, jobs[0].o.role.thinking)
+  assert.ok(!('prompt' in explorer))
+  jobs[0].fail(new Error(error))
+  await tick()
+  m.flush()
+  const [automatic] = JSON.parse(reports[0].content.split('\n')[1])
+  const [waited] = (await m.wait([id])).results
+  assert.deepEqual(waited, { id, run: 1, state: 'failed', role: 'Explorer', error: error.slice(0, 4000), truncated: true })
+  assert.equal(automatic.report, waited.error)
+  assert.equal(automatic.truncated, true)
+  const failed = m.inspect()
+  assert.ok(failed.tasks)
+  assert.equal(failed.tasks[0].error, error.slice(0, 159) + '…')
+  const detail = m.inspect(id)
+  assert.ok('error' in detail)
+  assert.equal(detail.error, error)
 })

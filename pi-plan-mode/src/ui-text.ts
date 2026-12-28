@@ -301,15 +301,6 @@ export function taskDetailDocument(
       lines.push(match ? `  - ${match.title}（${match.id}）` : `  - ${dependency}`)
     }
   }
-  lines.push('', '修订信息')
-  if (task.detail) {
-    lines.push(
-      `  修订 r${task.detail.revision}`,
-      `  约束 ${task.detail.counts.constraints} · 建议 ${task.detail.counts.suggestions} · 验收 ${task.detail.counts.acceptance}`,
-    )
-  } else {
-    lines.push('  （无修订元数据）')
-  }
   lines.push('', '详细说明')
   if (result?.error) {
     lines.push(`（读取失败：${sanitizeSingleLine(result.error)}）`)
@@ -390,7 +381,6 @@ export function buildRpcPages(plan: NormalizedReviewData): RpcPage[] {
   add('计划概览', [
     `计划：${plan.title}`,
     `版本：第 ${plan.revision} 版 · 状态：${plan.approved ? '已批准' : '待审阅'}`,
-    `概要：任务 ${plan.tasks.length} 个 · 决策 ${plan.decisions.length} 项 · 变更 ${plan.changes.length} 项 · 验收 ${plan.acceptance.length} 项`,
     '',
     '目标',
     ...(goalLines.length > 0 ? goalLines : ['（未填写目标）']),
@@ -400,9 +390,7 @@ export function buildRpcPages(plan: NormalizedReviewData): RpcPage[] {
   add('计划正文', bodyLines.length > 0 ? bodyLines : ['（正文为空）'])
 
   const decisionLines: string[] = []
-  if (plan.decisions.length === 0) {
-    decisionLines.push('（暂无关键决策）')
-  } else {
+  if (plan.decisions.length) {
     plan.decisions.forEach((decision, index) => {
       const lines = textLines(decision.text)
       decisionLines.push(`${index + 1}. [${decision.id}] ${lines[0] ?? '（空）'}`)
@@ -411,13 +399,11 @@ export function buildRpcPages(plan: NormalizedReviewData): RpcPage[] {
       }
       if (index < plan.decisions.length - 1) decisionLines.push('')
     })
+    add('关键决策', decisionLines)
   }
-  add('关键决策', decisionLines)
 
   const taskLines: string[] = []
-  if (plan.tasks.length === 0) {
-    taskLines.push('（暂无任务）')
-  } else {
+  if (plan.tasks.length) {
     plan.tasks.forEach((task, index) => {
       taskLines.push(`[${index + 1}] ${task.title}（${task.id}）`)
       const goal = textLines(task.goal)
@@ -430,19 +416,16 @@ export function buildRpcPages(plan: NormalizedReviewData): RpcPage[] {
       taskLines.push(`  依赖：${task.dependsOn.length > 0 ? task.dependsOn.join('、') : '无'}`)
       if (task.detail) {
         taskLines.push(
-          `  修订：r${task.detail.revision} · 约束 ${task.detail.counts.constraints} · 建议 ${task.detail.counts.suggestions} · 验收 ${task.detail.counts.acceptance}`,
+          `  约束 ${task.detail.counts.constraints} · 建议 ${task.detail.counts.suggestions} · 验收 ${task.detail.counts.acceptance}`,
         )
       }
       if (index < plan.tasks.length - 1) taskLines.push('')
     })
+    add('任务清单', taskLines)
   }
-  add('任务清单', taskLines)
 
-  const changeLines = listLines(plan.changes)
-  add('变更摘要', changeLines.length > 0 ? changeLines : ['（暂无变更摘要）'])
-
-  const acceptanceLines = listLines(plan.acceptance, true)
-  add('验收标准', acceptanceLines.length > 0 ? acceptanceLines : ['（暂无验收标准）'])
+  if (plan.changes.length) add('变更摘要', listLines(plan.changes))
+  if (plan.acceptance.length) add('验收标准', listLines(plan.acceptance, true))
   return pages
 }
 

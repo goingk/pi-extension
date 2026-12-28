@@ -250,7 +250,7 @@ export class ReviewComponent implements Component {
     }
     section('goal', '目标')
     section('body', '计划正文')
-    section('decisions', `关键决策 (${this.plan.decisions.length})`)
+    if (this.plan.decisions.length) section('decisions', `关键决策 (${this.plan.decisions.length})`)
     if (this.expanded.decisions) {
       this.plan.decisions.forEach((decision, index) => {
         rows.push({
@@ -261,14 +261,14 @@ export class ReviewComponent implements Component {
         })
       })
     }
-    section('tasks', `任务 (${this.plan.tasks.length})`)
+    if (this.plan.tasks.length) section('tasks', `任务 (${this.plan.tasks.length})`)
     if (this.expanded.tasks) {
       this.plan.tasks.forEach((task, index) => {
         rows.push({ key: `task:${index}`, kind: 'task', index, label: task.title })
       })
     }
-    section('changes', `变更摘要 (${this.plan.changes.length})`)
-    section('acceptance', `验收标准 (${this.plan.acceptance.length})`)
+    if (this.plan.changes.length) section('changes', `变更摘要 (${this.plan.changes.length})`)
+    if (this.plan.acceptance.length) section('acceptance', `验收标准 (${this.plan.acceptance.length})`)
     rows.push({ key: 'divider:actions', kind: 'divider', label: this.readOnly ? '只读操作' : '审阅操作' })
     for (const info of getReviewActions(this.readOnly)) {
       rows.push({
@@ -668,7 +668,7 @@ export class ReviewComponent implements Component {
       this.theme.fg(this.plan.approved ? 'success' : 'warning', status) +
       this.theme.fg(
         'muted',
-        ` · 修订 r${this.plan.revision} · 任务 ${this.plan.tasks.length} · 决策 ${this.plan.decisions.length}`,
+        ` · 第 ${this.plan.revision} 版`,
       ) +
       (this.readOnly ? this.theme.fg('warning', ' · 只读') : '')
     const right = this.theme.fg('dim', `第 ${selectedIndex + 1}/${Math.max(1, selectable.length)} 项`)
@@ -821,7 +821,6 @@ export class ReviewComponent implements Component {
         const meta: string[] = [`#${task.id}`]
         if (task.detail) {
           meta.push(
-            `修订 r${task.detail.revision}`,
             `约束 ${task.detail.counts.constraints}`,
             `建议 ${task.detail.counts.suggestions}`,
             `验收 ${task.detail.counts.acceptance}`,
@@ -849,10 +848,6 @@ export class ReviewComponent implements Component {
                 .join('、')
             : undefined
         appendLabeledBlock(row.key, indent, '依赖：', dependencyText, '无', 2)
-        const detailSummary = task.detail
-          ? `修订 r${task.detail.revision} · 约束 ${task.detail.counts.constraints} · 建议 ${task.detail.counts.suggestions} · 验收 ${task.detail.counts.acceptance}`
-          : undefined
-        appendLabeledBlock(row.key, indent, '详情：', detailSummary, '无修订元数据', 2)
         pushLine(indent + this.theme.fg('dim', 'Enter 查看完整详情'), row.key, false, row.key)
         continue
       }

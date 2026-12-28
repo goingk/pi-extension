@@ -48,7 +48,7 @@ function notify(ctx: Ctx, text: string, level: 'info' | 'warning' | 'error' = 'i
   else if (ctx.mode === 'print') process.stderr.write(clean(text) + '\n')
 }
 function panel(ctx: Ctx, p: Plan | undefined, access: Permissions) {
-  const label = p?.status === 'planning' && access.extended() ? '规划 · 自定义工具' : p && phase[p.status]
+  const label = p?.status === 'planning' && access.extended() ? '规划 · 自定义工具' : p ? phase[p.status] : ''
   if (!ctx.hasUI) return
   ctx.ui.setStatus('pw-plan', locked(p) ? '◆ ' + label : undefined)
   if (ctx.mode !== 'tui') return
@@ -57,32 +57,57 @@ function panel(ctx: Ctx, p: Plan | undefined, access: Permissions) {
     return
   }
   updatePanel(ctx, 'plan', [
-    '方案 v' + p.revision + ' · ' + label,
+    label,
     clean(p.title || '新计划'),
     clean(p.goal),
-    '决策 ' + p.decisions.length + ' · 未决 ' + p.open.length + ' · 工作项 ' + p.tasks.length,
+    ...(p.decisions.length || p.open.length || p.tasks.length
+      ? ['决策 ' + p.decisions.length + ' · 未决 ' + p.open.length + ' · 工作项 ' + p.tasks.length]
+      : []),
     ...p.open.map((x) => '? ' + clean(x)),
     ...p.tasks.map((t) => '· ' + t.id + '  ' + clean(t.title)),
     p.status === 'ready' ? '/plan review  审阅与批准' : '/plan  操作菜单',
   ])
 }
+// Bound the serialized message, including escaped user text. Never truncate a requirement.
+const indexBudget = 2700
 function shortIndex(p: Plan) {
-  return JSON.stringify({
+  const globals = {
     planId: p.planId,
     revision: p.revision,
     goal: p.goal,
     constraints: p.constraints,
     acceptance: p.acceptance,
-    tasks: p.tasks.map((t) => ({
-      id: t.id,
-      title: t.title,
-      dependsOn: t.dependsOn,
-      ...(t.detail ? { counts: t.detail.counts } : {}),
-      ref: workRef('plan:' + p.planId, t.id, t.workId),
-    })),
-  })
+  }
+  const tasks = p.tasks.map((t) => ({
+    id: t.id,
+    title: t.title,
+    goal: t.goal,
+    dependsOn: t.dependsOn,
+    ...(t.detail ? { counts: t.detail.counts } : {}),
+    ref: workRef('plan:' + p.planId, t.id, t.workId),
+  }))
+  const needsBody = !tasks.length || tasks.some(t => !t.counts || !Object.values(t.counts).some(Boolean))
+  const requirements = needsBody ? { body: markdownBody(p), decisions: p.decisions } : {}
+  const full = JSON.stringify({ ...globals, tasks, ...requirements })
+  if (full.length <= indexBudget) return full
+
+  const independent = tasks.filter(t => !t.dependsOn.length)
+  const overview = {
+    taskCount: tasks.length,
+    independentTaskCount: independent.length,
+    next: (tasks.length ? 'Use plan_read({}) for the full index or plan_read({"view":"task","taskId":"..."}) for details. ' : '') +
+      'Read missing requirements with plan_read({"view":"plan"}) before implementing. ' +
+      'If plan_read is unavailable, pause and tell the user which requirements are missing.',
+  }
+  let summary = { ...globals, ...overview, ...requirements }
+  if (JSON.stringify(summary).length > indexBudget) summary = { ...globals, ...overview }
+  const compact = JSON.stringify(summary)
+  if (compact.length > indexBudget) return JSON.stringify({ ...overview, title: p.title })
+  if (!independent.length) return compact
+  const preview = JSON.stringify({ ...summary, sampleIndependentTasks: independent.slice(0, 3) })
+  return preview.length <= indexBudget ? preview : compact
 }
-const planningNote = 'Planning only. Investigate, discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria. Delegate only read-only research. Do not implement until the user approves and starts the plan.'
+const planningNote = 'Planning only. Investigate, discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria when relevant. Delegate only read-only research. Do not implement until the user approves and starts the plan.'
 
 function contextNote(c: Ctx, p: Plan | undefined) {
   const message = c.sessionManager
@@ -415,7 +440,7 @@ export default function planMode(pi: ExtensionAPI) {
         return
       }
       if (!p.approved && ['implement', 'fresh'].includes(op)) {
-        notify(c, '请先用 /plan review 审阅并批准方案与任务，或用 /plan approve 明确批准并保存。', 'warning')
+        notify(c, '请先用 /plan review 审阅并批准方案，或用 /plan approve 明确批准并保存。', 'warning')
         return
       }
       const action: ReviewAction =

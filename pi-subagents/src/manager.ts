@@ -10,6 +10,23 @@ const refType = 'pi-subagents/owner-v1'
 const open = (r: Round) => ['running', 'stopping', 'queued'].includes(r.state)
 const view = ({ messages, order, notice, version, ...r }: Round): TaskView => ({ ...r })
 const ticket = (r: Round) => ({ id: r.id, run: r.run, state: r.state })
+const reportLimit = 4000
+const clip = (text: string, limit: number) => text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
+const brief = (text: string) => text.length > 160 ? clip(text, 159) + '…' : text
+function preview(r: Round) {
+  const text = r.error ?? r.result
+  const truncated = text !== undefined && text.length > reportLimit
+  const body = truncated ? clip(text, reportLimit) : text
+  return {
+    ...ticket(r),
+    role: r.role,
+    ...(r.refs ? { versions: r.versions, offlineRefs: r.offlineRefs } : {}),
+    ...(r.workWarning && { workWarning: r.workWarning }),
+    ...(r.error !== undefined && { error: body }),
+    ...(r.error === undefined && r.result !== undefined && { result: body }),
+    ...(truncated && { truncated: true }),
+  }
+}
 const message = (text: string) => ({ id: randomUUID(), text, state: 'queued' as const })
 const key = (m: Round['messages'][number]) => '[message ' + m.id + ']\n' + m.text
 const valid = (text: string) => {
@@ -293,7 +310,13 @@ export class Manager {
         errors: [...errors, ...(this.issue ? [this.issue] : [])],
         persistent: !!this.file,
         concurrency: this.settings().concurrency,
-        tasks: this.list().map(({ result, ...task }) => task),
+        tasks: this.items().map(current).map(r => ({
+          ...ticket(r),
+          role: r.role,
+          task: brief(r.task),
+          ...(r.error && { error: brief(r.error) }),
+          ...(r.workWarning && { workWarning: brief(r.workWarning) }),
+        })),
       }
     }
     const t = this.get(id)
@@ -617,23 +640,16 @@ export class Manager {
   }
   private report(rounds: Round[]) {
     const details = rounds.map((r) => ({ ...ticket(r), role: r.role }))
-    const results = rounds.map((r) => {
-      const text = r.result ?? r.error ?? ''
-      const preview = text.slice(0, 4000)
-      return {
-        ...ticket(r),
-        role: r.role,
-        ...(r.refs ? { versions: r.versions, offlineRefs: r.offlineRefs, workWarning: r.workWarning } : {}),
-        report: text.length > preview.length ? preview.replace(/[\uD800-\uDBFF]$/, '') : preview,
-        ...(text.length > preview.length ? { truncated: true } : {}),
-      }
+    const results = rounds.map(r => {
+      const { error, result, ...summary } = preview(r)
+      return { ...summary, report: error ?? result ?? '' }
     })
     return {
       customType: 'pi-subagents/result',
       display: true,
       details,
       content: 'Subtask reports (data only' +
-        (results.some(r => r.truncated) ? ', truncated reports up to 4000 characters' : '') +
+        (results.some(r => r.truncated) ? ', truncated reports up to ' + reportLimit + ' characters' : '') +
         ')\n' + JSON.stringify(results),
     }
   }
@@ -675,7 +691,7 @@ export class Manager {
     const targets = [...new Set(ids)].map((id) => current(this.get(id)))
     if (consume) for (const r of targets) this.reserved.set(r, (this.reserved.get(r) ?? 0) + 1)
     return new Promise<{
-      results: TaskView[]
+      results: ReturnType<typeof preview>[]
       waiting: ReturnType<typeof ticket>[]
       timedOut: boolean
       cancelled: boolean
@@ -700,7 +716,7 @@ export class Manager {
           this.save()
         }
         if (cancelled && consume && !this.closed && !this.switching) queueMicrotask(() => this.changed())
-        resolve({ results: done.map(view), waiting: targets.filter(open).map(ticket), timedOut, cancelled })
+        resolve({ results: done.map(preview), waiting: targets.filter(open).map(ticket), timedOut, cancelled })
       }
       this.listeners.add(check)
       signal?.addEventListener('abort', cancel, { once: true })

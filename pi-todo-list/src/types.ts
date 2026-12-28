@@ -30,7 +30,7 @@ export interface TaskEvidenceEntry {
 }
 
 export interface TaskEvidence extends TaskEvidenceEntry {
-  /** 后续补充的证据；原证据及其验证版本保持不变。 */
+  /** 兼容旧记录中的补充证据。 */
   supplements?: TaskEvidenceEntry[]
 }
 
@@ -38,7 +38,7 @@ export interface SourceBaseline {
   version: string
   detail?: DetailIndex
   constraintsHash: string
-  inapplicable?: boolean
+  summaryHash?: string
 }
 
 export interface Task extends TaskSpec {
@@ -55,16 +55,12 @@ export interface Task extends TaskSpec {
   completedAt?: number
   blockReason?: string
   report?: TaskReport
-  /** 独立验收证据；修订后复验必填。 */
+  /** 可选的完成结果。 */
   evidence?: TaskEvidence
   /** 执行中被复制分叉后，等待新的执行者接手。 */
   takeover?: boolean
-  /** 任务范围修订后需要重新验收。 */
-  reverify?: boolean
   scopeRevision?: number
   baseline?: Record<string, SourceBaseline>
-  /** 解除关联后保留原基线。null 表示已见但仍需复核，不能按首次关联处理。 */
-  sourceHistory?: Record<string, SourceBaseline | null>
   /** 显式关联的外部工作项引用。 */
   refs?: string[]
 }
@@ -153,11 +149,8 @@ export interface TaskChange {
   detail?: DetailInput
   detailPatch?: Patch[]
   reason?: string
-  /** 完成或补充验收证据。 */
+  /** 可选的完成结果。 */
   evidence?: string
-  /** 本次实际验收的来源引用与内容指纹。 */
-  reviews?: SourceReview[]
-  verifiedVersions?: Record<string, string>
   /** update 仅断言本步的当前开放状态；旧 status 操作用此字段指定目标状态。 */
   status?: TaskStatus | string
   listId?: string
@@ -191,7 +184,7 @@ export interface WorkRefSummary {
   revision?: number
   globalGoal?: string
   constraintsCount?: number
-  changedSections?: Section[]
+  changedSections?: (Section | 'summary')[]
   ref: string
   id?: string
   title?: string
@@ -225,7 +218,6 @@ export interface TaskSummary {
   goal?: string
   blockReason?: string
   takeover?: boolean
-  reverify?: boolean
   /** 本任务在待办来源中的稳定工作项引用。 */
   ref?: string
   /** 关联的外部工作项摘要、版本与分类索引。 */

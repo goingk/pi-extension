@@ -4,7 +4,7 @@ import { Text } from '@earendil-works/pi-tui'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { applyChanges, operation, readTodo } from './core.ts'
 import { errorZh, renderReadText, renderUpdateText, safeText } from './render.ts'
-import type { Patch, ReadSummary, Section, TaskChange, TaskSummary, UpdateInput, UpdateResult } from './types.ts'
+import type { Patch, ReadOptions, ReadSummary, Section, SourceReview, TaskChange, TaskSummary, UpdateInput, UpdateResult } from './types.ts'
 
 const str = T.String()
 const opt = T.Optional
@@ -14,49 +14,35 @@ const detail = T.Object({
   constraints: opt(T.Array(str)),
   suggestions: opt(T.Array(str)),
   acceptance: opt(T.Array(str)),
-}, { ...strict, description: 'Initial rules. Item IDs are automatic.' })
+}, strict)
 const links = {
-  parentId: opt(T.Union([str, T.Null()], { description: 'Direct parent or null for root.' })),
-  refs: opt(T.Array(T.String({ pattern: '^work:' }), { description: 'External work only. [] unlinks.' })),
+  parentId: opt(T.Union([str, T.Null()])),
+  refs: opt(T.Array(T.String({ pattern: '^work:' }))),
+  dependsOn: opt(T.Array(str)),
 }
-const prerequisites = opt(T.Array(str, { description: 'Direct prerequisite IDs in source order. [] clears.' }))
-const source = { ref: str, version: str }
-const review = T.Union([
-  T.Object({ ...source, evidence: str }, strict),
-  T.Object({ ...source, reason: T.String({ description: 'Why inapplicable' }) }, strict),
-])
 const change = T.Union([
   T.Object({
     op: T.Literal('add'),
-    id: opt(T.String({ description: 'Set for requested IDs or same-batch references.' })),
-    title: T.String({ description: 'Exact title without the ID.' }),
-    dependsOn: prerequisites,
-    goal: opt(T.String({ description: 'Outcome assigned to this task. Omit if unspecified. Share only if explicit.' })),
+    id: opt(str), title: str, goal: opt(str),
     ...links, detail: opt(detail),
   }, strict),
   T.Object({
-    op: T.Literal('update', { description: 'Reopen closed tasks before editing.' }),
-    id: str, title: opt(str),
-    goal: opt(T.String({ description: 'Omit to keep. Only "" clears the goal. Whitespace alone is invalid.' })),
-    ...links, dependsOn: prerequisites,
+    op: T.Literal('update'), id: str, title: opt(str),
+    goal: opt(T.String({ description: 'Omit to keep, "" to clear.' })),
+    ...links,
     status: opt(T.String({
       enum: ['pending', 'in_progress', 'blocked'],
-      description: 'Checks status at this step. Use a separate operation to change it.',
+      description: 'Assert current status only.',
     })),
   }, strict),
   T.Object({ op: T.Literal('add_detail'), id: str, section, text: str }, strict),
   T.Object({ op: T.Literal('replace_detail'), id: str, section, itemId: str, text: str }, strict),
   T.Object({ op: T.Literal('remove_detail'), id: str, section, itemId: str }, strict),
-  T.Object({ op: T.Literal('move_detail', { description: 'Change category, retaining ID and text.' }), id: str, section, itemId: str, to: section }, strict),
-  T.Object({
-    op: T.Literal('complete', { description: 'Finish or add evidence after completion. Skip start unless requested.' }), id: str,
-    evidence: opt(T.String({ description: 'This task\'s results with exact values and IDs. Required for linked tasks and re-verification.' })),
-    reviews: opt(T.Array(review, { minItems: 1, description: 'Changed sources only. Copy ref and current version.' })),
-    verifiedVersions: opt(T.Record(str, str, { description: 'Legacy alternative to reviews.' })),
-  }, strict),
+  T.Object({ op: T.Literal('move_detail'), id: str, section, itemId: str, to: section }, strict),
+  T.Object({ op: T.Literal('complete'), id: str, evidence: opt(str) }, strict),
   T.Object({ op: T.Literal('block'), id: str, reason: opt(str) }, strict),
   T.Object({ op: T.String({ enum: ['start', 'pending', 'unblock', 'cancel', 'reopen', 'remove'] }), id: str }, strict),
-  T.Object({ op: T.String({ enum: ['archive', 'clear'], description: 'Archive the active list.' }) }, strict),
+  T.Object({ op: T.String({ enum: ['archive', 'clear'] }) }, strict),
   T.Object({ op: T.Literal('restore'), listId: str }, strict),
 ])
 const readParams = T.Object({
@@ -66,8 +52,8 @@ const readParams = T.Object({
   includeHistory: opt(T.Boolean()),
 }, strict)
 const updateParams = T.Object({
-  version: opt(T.Integer({ description: 'Latest todo_read version. Required for edits, remove, archive, clear, restore and re-verification.' })),
-  changes: T.Array(change, { minItems: 1, description: 'Up to 100 changes. Consecutive detail edits per task count as one.' }),
+  version: opt(T.Integer({ description: 'From todo_read. Required for edits, replacing evidence, remove, archive, clear and restore.' })),
+  changes: T.Array(change, { minItems: 1 }),
 }, strict)
 
 // Accept earlier calls without advertising a second, overlapping way to request details.
@@ -87,18 +73,20 @@ function prepare(args: any) {
     return { ...fields, op: operation(row) }
   }) }
   // Pi coerces booleans and fractions to integers, and null to string values.
-  // Check the original JSON before that can change evidence or list versions.
+  // Validate the original JSON before any conversion.
   if (!Value.Check(updateParams, updated)) {
     const i = updated.changes.findIndex((r: unknown) => !Value.Check(change, r))
     if (i < 0) throw Error('Invalid batch. Supply version and a non-empty changes array')
     const row = updated.changes[i]
     const schema = change.anyOf.find(s => Value.Check(s.properties.op, row?.op))
     const issue = schema && [...Value.Errors(schema, row)][0]
-    const why = issue ? (issue.instancePath + ' ' + issue.message).trim() : 'Unknown operation'
-    const hint = row?.detail && Object.hasOwn(row.detail, 'goal') ? 'Put goal next to title, outside detail.'
-      : Array.isArray(row?.refs) && row.refs.some((r: unknown) => typeof r === 'string' && !r.startsWith('work:'))
-        ? 'Use dependsOn for prerequisite task IDs. Only external work: references go in refs.'
-        : why
+    let hint = issue ? (issue.instancePath + ' ' + issue.message).trim() : 'Unknown operation'
+    if (row?.reviews !== undefined || row?.verifiedVersions !== undefined)
+      hint = 'Use complete with optional evidence. Source reviews are no longer needed.'
+    else if (row?.detail && Object.hasOwn(row.detail, 'goal'))
+      hint = 'Put goal next to title, outside detail.'
+    else if (Array.isArray(row?.refs) && row.refs.some((r: unknown) => typeof r === 'string' && !r.startsWith('work:')))
+      hint = 'Use dependsOn for prerequisite task IDs. Only external work: references go in refs.'
     throw Error('Change ' + (i + 1) + ': Invalid arguments: ' + hint)
   }
   return updated
@@ -141,13 +129,10 @@ function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }
 }
 
 const descriptions = {
-  todo_read: 'For one known task, pass id directly for its summary, handoff ref and list version. Use {} to find tasks or check overall progress. Add section "all" for item IDs, details and evidence.',
-  todo_update: 'Submit exactly the requested steps in one ordered atomic batch. Group fields per task in one add or update. ' +
-    'Select the effective revision first. Match each ID and title to its own goal and direct prerequisites. Cross-check repeated dependencies against both records. ' +
-    'Copy verbatim text without delimiters. Detail files are read-only. Complete children before parents. ' +
-    '"Review required" means nothing was saved. Check changed sources and resubmit the full batch.',
+  todo_read: 'Use {} for progress or id directly for a task, refs, warnings and list version. Add section "all" for details, item IDs and results.',
+  todo_update: 'Apply up to 100 logical changes in order, atomically. Keep goals and direct dependsOn IDs specific to each task. Use refs for external work. Complete children first. Reopen closed tasks before editing.',
 }
-const info = { todo_read: '查看待办进度、关联来源和详情', todo_update: '批量更新任务、依赖和验收证据' }
+const info = { todo_read: '查看待办进度、关联来源和详情', todo_update: '批量更新任务、依赖和完成结果' }
 
 function registerInfo(pi: ExtensionAPI) {
   let off: (() => void) | undefined
@@ -176,34 +161,52 @@ function registerInfo(pi: ExtensionAPI) {
   pi.on?.('session_start', bind)
 }
 
-function modelTask({ statusLabel, detailText, warnings, detailError, id, title, goal, parentId, dependsOn, ...task }: TaskSummary) {
-  return { id, title, goal: goal ?? '', parentId: parentId ?? null, dependsOn, ...task, refs: task.refs ?? [], detail: task.detail ?? null, ...(warnings?.length ? { warnings } : {}) }
+// Model views deliberately select fields. File paths, fingerprints and UI metadata stay in details.
+function taskRow({ id, title, status, goal, parentId, dependsOn, blockReason, takeover }: TaskSummary) {
+  return { id, title, status, goal, parentId, dependsOn: dependsOn.length ? dependsOn : undefined, blockReason, takeover }
 }
 
-function modelRead(result: ReadSummary) {
-  const { stateKey, item, items, warnings, workText, workBodyStart, workHeaderZh, counts, title, goal, ...data } = result
+// Only older sessions have source reviews. Preserve their findings on explicit detail reads.
+function findings(reviews?: SourceReview[]) {
+  return reviews?.map(({ ref, evidence, reason }) => ({ ref, evidence, reason }))
+}
+
+function modelTask(item: TaskSummary, showResults: boolean) {
+  const { ref, refs, participants, warnings, detail, evidence, report } = item
+  return {
+    ...taskRow(item), ref,
+    detail: detail && { counts: detail.counts },
+    refs: refs?.map(({ ref, id, title, goal, globalGoal, counts, constraintsCount, changedSections, offline, error }) => ({
+      ref, id, title, goal, globalGoal, changedSections, offline: offline || undefined, error,
+      counts: counts && Object.values(counts).some(Boolean) ? counts : undefined,
+      constraintsCount: constraintsCount || undefined,
+    })),
+    participants: participants?.map(({ id, run, role, state }) => ({ id, run, role, state })),
+    warnings,
+    evidence: showResults && evidence?.text ? {
+      text: evidence.text,
+      previous: item.status !== 'completed' || undefined,
+      reviews: findings(evidence.reviews),
+      supplements: evidence.supplements?.map(({ text, reviews }) => ({ text, reviews: findings(reviews) })),
+    } : undefined,
+    report: showResults && report ? { ok: report.ok, summary: report.summary } : undefined,
+  }
+}
+
+function modelRead(result: ReadSummary, showResults: boolean) {
+  const { version, title, goal, progress, item, items, ref, detailText, detailError, message, history } = result
   return JSON.stringify({
-    ...data,
+    version, message,
     title: result.source === 'manual' && title === '待办清单' ? undefined : title,
     goal: result.source === 'manual' && goal === '独立任务清单' ? undefined : goal,
-    item: item && modelTask(item),
-    // A task's own handoff ref is available by id. It is not a linked requirement.
-    items: items?.map(row => {
-      const { ref, refs, ...summary } = modelTask(row)
-      return refs.length ? { ...summary, refs } : summary
-    }),
-    ...(result.ref || !result.listId ? {} : {
-      write: {
-        tool: 'todo_update',
-        example: { version: result.version, changes: [{ op: 'add', id: 'T', title: 'Export', dependsOn: ['A'] }] },
-        fields: 'Edit with update. Include each assigned goal. Use parent or sibling goals only if explicitly shared. Omit unchanged fields.',
-        status: 'Omit to keep. Use pending to pause, unblock to return to pending, reopen before editing closed tasks.',
-        ...((item?.detail || items?.some(t => t.detail)) ? {
-          detail: 'Edit by section and itemId. Use move_detail to change category without replacing the item.',
-        } : {}),
-      },
-    }),
-    history: result.history?.map((h) => ({ ...h, title: h.source === 'manual' && h.title === '待办清单' ? undefined : h.title })),
+    constraintsCount: result.constraintsCount || undefined,
+    progress: progress && { total: progress.total, completed: progress.completed },
+    items: items?.map(task => ({ ...taskRow(task), warningCount: task.warnings?.length || undefined })),
+    item: item && modelTask(item, showResults),
+    ref, detailText, detailError,
+    history: history?.map(({ listId, source, title, total, completed, archivedAt }) => ({
+      listId, title: source === 'manual' && title === '待办清单' ? undefined : title, total, completed, archivedAt,
+    })),
   })
 }
 
@@ -220,9 +223,9 @@ export function registerTools(pi: ExtensionAPI): void {
     parameters: readParams,
     prepareArguments: prepareRead,
     async execute(_callId, args, _signal, _onUpdate, ctx) {
-      const options = args.section === 'all' ? { ...args, section: undefined, detail: true } : args
-      const details = readTodo(pi, ctx, options as Parameters<typeof readTodo>[2])
-      return { content: [{ type: 'text', text: modelRead(details) }], details }
+      const options: ReadOptions = args.section === 'all' ? { ...args, section: undefined, detail: true } : args as ReadOptions
+      const details = readTodo(pi, ctx, options)
+      return { content: [{ type: 'text', text: modelRead(details, !!options.detail && !options.ref) }], details }
     },
     renderCall: (args) => new Text('读取待办 ' + safeText(args?.id), 0, 0),
     renderResult({ details, content }, _, _theme, ctx) {
@@ -259,7 +262,8 @@ export function registerTools(pi: ExtensionAPI): void {
         if (isDetail(entry)) return { op: entry.op, id: entry.id, itemId: entry.itemId }
         return row
       })
-      return { content: [{ type: 'text', text: JSON.stringify({ ...details, applied }) }], details }
+      const { ok, version, warnings, counts, total } = details
+      return { content: [{ type: 'text', text: JSON.stringify({ ok, version, applied, warnings, counts, total }) }], details }
     },
     renderCall: () => new Text('更新待办', 0, 0),
     renderResult({ details, content }, _, _theme, ctx) {

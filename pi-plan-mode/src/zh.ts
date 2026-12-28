@@ -37,7 +37,7 @@ const errors = new Map([
   ['Duplicate task ID or over 300 tasks', '任务编号重复或超过 300 项'],
   ['Task dependency cycle', '任务依赖形成循环'],
   ['Task dependency not found', '依赖的任务不存在'],
-  ['Ready requires title, goal, body, tasks and acceptance', '定稿需要标题、目标、方案正文、任务和验收条件'],
+  ['Ready requires title, goal and body', '定稿需要标题、目标和方案正文'],
   ['Resolve open questions before review', '仍有未决问题，先澄清并更新 open'],
   ['User must start planning or revision first', '请先由用户进入规划或修订状态'],
   ['Stale draft. Read again', '草案已更新，请重新读取'],
@@ -71,7 +71,6 @@ export function errorZh(message: string) {
   if (message.startsWith('Cyclic work reference ')) return '工作项引用形成循环'
   if (message.includes(' detail verification failed ')) return '工作项详情校验失败'
   if (message.startsWith('Missing decision ') && message.includes(' in ')) return '章节引用了不存在的决策 ' + message.split(' ')[2]
-  if (message.startsWith('Missing acceptance for ')) return '请补充任务验收细节 ' + message.slice('Missing acceptance for '.length)
   if (/^(ls|grep|find) denied during planning$/.test(message)) return '规划期间未允许 ' + message.split(' ')[0]
   if (/role|permission|denied|not allowed|blocked/i.test(message) && !errors.has(message)) return '当前角色或权限不允许此操作'
   return errors.get(message) ?? (/[一-龥]/.test(message) ? message : '规划操作失败，请检查参数、权限和方案文件')

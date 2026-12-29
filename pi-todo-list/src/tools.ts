@@ -56,10 +56,10 @@ const statusChange = T.Object({
 const statusParams = T.Object({
   ...T.Partial(statusChange).properties,
   changes: opt(T.Array(statusChange, { minItems: 1, maxItems: 100 })),
-  version: opt(T.Integer({ description: 'Required to replace evidence.' })),
+  version: opt(T.Integer({ description: 'Required to replace or clear prior evidence.' })),
 }, { ...strict, minProperties: 1 })
 const editParams = T.Object({
-  version: opt(T.Integer({ description: 'Required unless all changes are add.' })),
+  version: opt(T.Integer({ description: 'Required unless add-only.' })),
   changes: T.Array(change, { minItems: 1 }),
 }, strict)
 
@@ -175,10 +175,10 @@ function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }
 }
 
 const descriptions = {
-  todo_list: 'List current task IDs, titles, status, progress and version.',
-  todo_get: 'Get task, version and selfRef by local id or source by ref (sources[].ref). Pass both to check the link. Use section "all" for full details.',
-  todo_status: 'Set {id,status} or batch in changes (ordered, atomic). Only blocked takes reason. Only completed takes evidence. Use pending to reopen. Finish children first.',
-  todo_edit: 'Add, patch or remove tasks and details in order (atomic, 100 max). dependsOn uses local IDs. refs replaces direct sources.',
+  todo_list: 'Find task IDs or check progress. Known IDs need no list lookup. todo_get also returns version.',
+  todo_get: 'Get task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to check the link. Local section "all" includes details, item IDs and evidence. After writes use applied and version. Reread only on request or for missing data.',
+  todo_status: 'Set {id,status} directly or atomic changes in order. reason only for blocked. For completed omit evidence unless given an explicit result to record. Reopen with pending before edits. Finish children first.',
+  todo_edit: 'Add, patch or remove tasks and details in order (atomic). Keep id separate from title. dependsOn uses local IDs. refs replaces direct sources.',
 }
 const info = {
   todo_list: '查看当前待办清单和进度',
@@ -244,22 +244,22 @@ function modelTask(item: TaskSummary, showResults: boolean) {
 }
 
 // Keep guidance local to the read that exposes the corresponding choice.
-function readHint({ message, ref, item, detailText, detailError, progress }: ReadSummary, full: boolean) {
-  if (message || ref) return message
+function readHint({ message, ref, item, detailError }: ReadSummary, full: boolean) {
+  if (message || ref || !item) return message
   const hints: string[] = []
-  if (full && item?.detail && detailText && !detailError)
-    hints.push('All local sections and item IDs included. Use version for detail edits.')
-  if (item?.refs?.length)
+  const closed = item.status === 'completed' || item.status === 'cancelled'
+  if (full && item.detail && !detailError && !closed)
+    hints.push('All sections included. Edit with these item IDs and version.')
+  if (item.refs?.length)
     hints.push('Read sources with sources[].ref alone. Source IDs are external.')
-  else if (item?.ref && !detailError)
-    hints.push('No linked sources.')
-  if (item?.ref && !detailError) {
+  if (item.ref && !detailError) {
     const cancelled = item.parents?.find(parent => parent.status === 'cancelled')
     if (cancelled) hints.push('Reopen cancelled parent ' + cancelled.id + ' before handing off selfRef.')
-    else hints.push(item.status === 'cancelled' ? 'Reopen before handing off selfRef.' : 'selfRef is for handoff.')
+    else if (item.status === 'cancelled') hints.push('Reopen before handing off selfRef.')
+    else if (item.refs?.length) hints.push('selfRef is for handoff.')
   }
-  if (progress?.completed || progress?.cancelled || item?.status === 'completed' || item?.status === 'cancelled')
-    hints.push('Before editing a closed task, reopen with todo_status({id,status:"pending"}) and use its version.')
+  if (closed)
+    hints.push('Before editing, reopen with todo_status({id,status:"pending"}) and use its version.')
   return hints.join(' ') || undefined
 }
 
@@ -288,9 +288,7 @@ function recover(error: unknown, current?: string): never {
   else if (/Detail requires id|Unknown section/.test(message))
     tip = 'Use todo_list({}) for IDs, then todo_get({id:"...", section:"all"}) or pass a linked ref.'
   else if (/Missing version|Stale version/.test(message))
-    tip = current
-      ? 'No changes saved. Check the target before retrying with version alongside changes.\n' + current
-      : 'No changes saved. Recheck the targets and submit version alongside changes or at the top level for one status.'
+    tip = 'No changes saved. Check the targets and retry with version at the top level.' + (current ? '\n' + current : '')
   else if (/Item not found|detail item/i.test(message))
     tip = 'Use todo_get({id:"...", section:"all"}) to check the itemId and section.'
   else if (/No (active )?list/i.test(message))
@@ -366,7 +364,8 @@ async function conflictTarget(ctx: ExtensionToolContext, changes: TaskChange[], 
 }
 
 async function write(
-  pi: ExtensionAPI, ctx: ExtensionToolContext, source: Parameters<typeof batch>[0], canGet: () => boolean,
+  pi: ExtensionAPI, ctx: ExtensionToolContext, kind: 'edit' | 'status',
+  source: Parameters<typeof batch>[0], canGet: () => boolean,
 ) {
   const { input, groups } = batch(source)
   let details: UpdateResult
@@ -388,16 +387,19 @@ async function write(
   for (const row of details.applied) if (row.op === 'update') row.op = 'patch'
   let patchIndex = 0
   const applied = source.changes.map((entry, i) => {
-    const { warning, detailItemIds, ...row } = details.applied[groups[i]]
+    const { op, warning, detailItemIds, ...row } = details.applied[groups[i]]
     if (groups[i] !== groups[i - 1]) patchIndex = 0
     if (isDetail(entry)) return {
       op: entry.op, id: row.id, title: row.title, section: entry.section,
       itemId: detailItemIds?.[patchIndex++], to: entry.to,
       ...receiptPreview('text', entry.op === 'add_detail' || entry.op === 'replace_detail' ? entry.text : undefined),
     }
-    return { ...row, ...receiptPreview('evidence', entry.op === 'complete' ? entry.evidence : undefined) }
+    return {
+      op: kind === 'edit' ? op : undefined, ...row,
+      ...receiptPreview('evidence', entry.op === 'complete' ? entry.evidence : undefined),
+    }
   })
-  const { ok, version, warnings, counts, total } = details
+  const { ok, version, warnings, counts, total, reopenedWithEvidence } = details
   // Keep every operation identifiable, even for batches with very long goals or dependency lists.
   const compact = JSON.stringify(applied).length > 12000
   const rows = compact ? applied.map(row => {
@@ -406,7 +408,13 @@ async function write(
     const { goal, parentId, dependsOn, refs, reason, ...summary } = core
     return summary
   }) : applied
-  const receipt = { ok, version, applied: rows, compact: compact || undefined, warnings, counts, total }
+  const message = reopenedWithEvidence
+    ? 'To complete ' + reopenedWithEvidence.join(', ') + ' again, pass top-level version. Omitting evidence clears the prior result.'
+    : undefined
+  const receipt = {
+    ok, version, applied: rows, compact: compact || undefined, warnings, message,
+    progress: { total, completed: counts.completed },
+  }
   return { content: [{ type: 'text' as const, text: JSON.stringify(receipt) }], details }
 }
 
@@ -462,7 +470,7 @@ export function registerTools(pi: ExtensionAPI): void {
       const { version, changes, ...single } = prepareStatus(args)
       const rows = (changes ?? [single]).map(({ status, ...fields }) =>
         ({ ...fields, op: operation({ op: 'status', status }) }))
-      return write(pi, ctx, { version, changes: rows }, canGet)
+      return write(pi, ctx, 'status', { version, changes: rows }, canGet)
     },
     renderCall: (args) => new Text('更新待办状态 ' + safeText(args?.id), 0, 0),
     renderResult: renderWrite,
@@ -476,7 +484,7 @@ export function registerTools(pi: ExtensionAPI): void {
     parameters: editParams,
     prepareArguments: prepareEdit,
     async execute(_callId, args, _signal, _onUpdate, ctx) {
-      return write(pi, ctx, prepareEdit(args), canGet)
+      return write(pi, ctx, 'edit', prepareEdit(args), canGet)
     },
     renderCall: () => new Text('编辑待办', 0, 0),
     renderResult: renderWrite,

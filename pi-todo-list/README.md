@@ -18,15 +18,17 @@
 | --- | --- |
 | `todo_list({})` | 清单版本、进度和所有任务的编号、标题、状态等摘要。有提示的任务带 `warningCount` |
 | `todo_get({id:"W1"})` | 清单版本、单项摘要、交接用的 `selfRef`，以及已有的来源 `sources`、参与者和提示 |
-| `todo_get({id:"W1", section:"all"})` | 一次读取本地约束、建议、验收条件、条目编号和完成结果。兼容旧版 `detail:true` |
+| `todo_get({id:"W1", section:"all"})` | 一次读取本地约束、建议、验收条件、条目编号和完成结果，不展开关联来源的正文。兼容旧版 `detail:true` |
 | `todo_get({ref:"<来源 ref>"})` | 当前活动清单关联的外部来源、全局要求和详情正文，不指定本地任务 |
 | `todo_get({id:"W1", ref:"<来源 ref>", section:"constraints"})` | 校验该任务的关联后，返回来源的全局约束和该分类正文 |
 
-已知编号时可直接调用 `todo_get`。必须给出本地任务 `id` 或以 `work:` 开头的 `ref`，空参数或单传 `section:"all"` 会报错。旧清单仍可恢复，旧报告、复核理由和补证正文可用 `section:"all"` 查看。
+按标题找编号或查看整体进度时用 `todo_list`。已知编号时可直接用 `todo_get` 取得单项和清单版本，普通状态变更可直接用 `todo_status`。`todo_get` 必须给出本地任务 `id` 或以 `work:` 开头的 `ref`，空参数或单传 `section:"all"` 会报错。旧清单仍可恢复，旧报告、复核理由和补证正文可用 `section:"all"` 查看。
+
+读取开放任务的全部本地详情后，可直接用返回的条目编号和版本编辑，无需逐个分类重读。移动条目时用 `move_detail` 保留编号。关联来源、关闭任务和交接限制按需提示。
 
 ## 更新进度
 
-只改状态时使用 `todo_status`。单项直接传 `id` 和目标 `status`，多项放进 `changes`。两种形式不能混用，均不传 `op`。
+只改状态时使用 `todo_status`。单项直接传 `id` 和目标 `status`，多项放进 `changes`。两种形式不能混用。请求和模型收到的回执都用 `status` 表示状态，不含 `op`。
 
 ```js
 todo_status({id:"W1", status:"in_progress"})
@@ -36,11 +38,11 @@ todo_status({changes:[
 ]})
 ```
 
-可选状态为 `pending`、`in_progress`、`blocked`、`completed`、`cancelled`。用 `pending` 解除阻塞或重开任务。仅阻塞时可附 `reason`，仅完成时可附 `evidence`。替换已有结果时须在最外层提供当前清单 `version`。此工具拒绝标题、依赖、详情等任务定义字段。
+可选状态为 `pending`、`in_progress`、`blocked`、`completed`、`cancelled`。用 `pending` 解除阻塞或重开任务。仅阻塞时可附 `reason`，仅完成时可附 `evidence`。替换或清除已有结果时须在请求顶层提供当前清单 `version`。此工具拒绝标题、依赖、详情等任务定义字段。
 
 ## 创建和编辑任务
 
-`todo_edit` 支持 `add`、`patch`、`remove` 和下表中的四种详情操作。`patch` 只修改传入的字段。批次只包含 `add` 时可省略 `version`，其他编辑都需要在 `changes` 同级传入当前清单版本。
+`todo_edit` 支持 `add`、`patch`、`remove` 和下表中的四种详情操作。编号 `id` 和标题 `title` 分开填写。`patch` 只修改传入的字段。批次只包含 `add` 时可省略 `version`，其他编辑都需要在 `changes` 同级传入当前清单版本。
 
 ```js
 todo_edit({changes:[
@@ -61,6 +63,8 @@ todo_edit({version:1, changes:[
 ## 批次和回执
 
 两个写入工具各自按顺序处理 `changes`，每批最多 100 项逻辑变更。同一任务可连续操作。任何一项校验失败，当前批次都不写入，之前成功的调用保持生效。清单和引用索引在同一条会话记录中提交。
+
+写入成功后，用 `applied` 确认变更，后续写入可沿用回执的 `version`。用户要求复核或回执缺少所需信息时，再按需读取。两个写入工具和 `todo_list` 都用 `progress: {total, completed}` 返回进度，终端界面仍显示五种状态的计数。
 
 同一分支只维护一个待办状态 `version`，有变化的批次递增一次。任务、完成结果和新详情不再各自维护修订号。切换会话或分支后请重新读取，数字版本在不同分支上可能相同。
 
@@ -88,7 +92,8 @@ todo_edit({version:1, changes:[
 
 ## 完成和结果
 
-- `todo_status({id:"W2", status:"completed"})` 即可完成，按需加 `evidence` 记录本次结果。已完成任务重复提交且省略结果时保留原值。重开后旧结果标为 `previous:true`，再次完成时需携带当前版本才能替换或清除旧结果。
+- `todo_status({id:"W2", status:"completed"})` 即可完成。仅在有明确结果要记录时填写 `evidence`，单纯标记完成时省略。对已完成任务重复提交时，省略 `evidence` 会保留原值。
+- 本批重开的任务若提交后仍开放且保留旧结果，回执会提示再次完成时在顶层传 `version`。旧结果在完整读取时标为 `previous:true`。再次完成时传入新结果会替换旧结果，省略则会清除旧结果。
 - 每个关联来源只保存关联时的内容指纹。来源变化时，单项读取返回 `sources[].changed:true`，可按需用 `todo_get({ref})` 查看最新内容。来源变化、不可用或参与者仍在执行时只提示。外部变化和迟到报告不会自动重开任务。
 - 由主智能体判断是否复查或返工。新调用不再接受 `reviews` 或 `verifiedVersions`。本地任务与上级任务的详情完整性、依赖和状态检查仍生效。
 

@@ -135,6 +135,8 @@ export interface UpdateResult {
   version: number
   listId?: string
   applied: ChangeResult[]
+  /** Reopened in this batch and still carrying a prior result. */
+  reopenedWithEvidence?: string[]
   counts: Record<TaskStatus, number>
   total: number
   warnings?: string[]

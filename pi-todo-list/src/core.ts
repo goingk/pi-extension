@@ -708,7 +708,7 @@ export function applyChanges(
       throw new Error('Change ' + (position.index + 1) + task + ': ' + error.message, { cause: error })
     }
   }
-  const { applied } = withStagedDetails(ctx, validate, ({ changed }) => {
+  const { applied, reopened } = withStagedDetails(ctx, validate, ({ changed }) => {
     if (changed) commit(pi, ctx, state, previousId)
   })
   const warnings: string[] = []
@@ -725,11 +725,16 @@ export function applyChanges(
   }
   refreshPanel(ctx, state)
   const counts = countsOf(state.active?.tasks ?? [])
+  // Later changes can close the task again or replace it under the same ID.
+  const retained = reopened.size ? state.active?.tasks
+    .filter(t => reopened.has(t) && t.evidence && t.status !== 'completed' && t.status !== 'cancelled')
+    .map(t => t.id) : undefined
   return {
     ok: true,
     version: state.version,
     ...(state.active ? { listId: state.active.listId } : {}),
     applied,
+    ...(retained?.length ? { reopenedWithEvidence: retained } : {}),
     ...(warnings.length ? { warnings } : {}),
     counts,
     total: state.active?.tasks.length ?? 0,
@@ -758,6 +763,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
   if (state.active) rememberList(state.active)
   const setRefs = refEditor(ctx, local)
   const applied: (ChangeResult & { completion?: { list: TodoList; task: Task } })[] = []
+  const reopened = new Set<Task>()
   let changed = false
   for (const [index, change] of input.changes.entries()) {
     position.index = index
@@ -974,8 +980,9 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
       changed ||= did
       continue
     }
-    if (op === 'reopen') {
+    if (op === 'reopen' || (op === 'pending' && ['completed', 'cancelled'].includes(task.status))) {
       const did = reopenOnTask(state, task)
+      if (did) reopened.add(task)
       applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
@@ -988,7 +995,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         delete task.agentId
         task.updatedAt = now()
         did = true
-      } else if (['completed', 'cancelled'].includes(task.status)) did = reopenOnTask(state, task)
+      }
       applied.push({ op, ...receipt(task, change), status: task.status })
       changed ||= did
       continue
@@ -996,7 +1003,7 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
     throw Error('Unsupported operation: ' + String(op))
   }
   position.index = -1
-  return { applied, changed }
+  return { applied, changed, reopened }
 }
 
 function checkEditedRelations(tasks: readonly Task[], task: Task) {

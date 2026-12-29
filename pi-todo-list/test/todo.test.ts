@@ -1217,7 +1217,7 @@ test('平铺详情操作与清单更新共享原子批次和变更上限', async
   assert.deepEqual(readDocument(ctx, d).constraints, [{ id: 'A1', text: 'Double check' }])
 })
 
-test('仅成功读取本地全部详情时提示已包含所有分类和条目编号', async () => {
+test('普通读取省略常规提示，完整读取开放任务的详情时才提示可直接编辑', async () => {
   const { pi, ctx } = makeHost()
   const tools: any[] = []
   pi.registerTool = (tool: any) => tools.push(tool)
@@ -1232,15 +1232,16 @@ test('仅成功读取本地全部详情时提示已包含所有分类和条目�
   ] })
   const all = { id: 'A', section: 'all' }
   const full = await read(all)
-  assert.match(full.message, /All local sections and item IDs/)
-  assert.match(full.detailText, /Constraints[\s\S]*C1[\s\S]*Suggestions[\s\S]*Acceptance[\s\S]*A1/)
-  assert.match(full.message, /No linked sources.*selfRef.*handoff/)
-  for (const args of [{ id: 'A' }, { id: 'A', section: 'constraints' }, { ...all, id: 'B' }]) {
-    const { message } = await read(args)
-    assert.match(message, /No linked sources/)
-    assert.doesNotMatch(message, /All local sections/)
-  }
+  assert.match(full.message, /All sections included.*item IDs.*version/)
+  assert.doesNotMatch(full.message, /No linked sources|selfRef/)
+  assert.match(full.detailText, /Constraints[\s\S]*C1[\s\S]*离线[\s\S]*Suggestions[\s\S]*Acceptance[\s\S]*A1[\s\S]*通过/)
+  assert.match(full.item.selfRef, /^work:/)
+  for (const args of [{ id: 'A' }, { id: 'A', section: 'constraints' }, { ...all, id: 'B' }])
+    assert.equal((await read(args)).message, undefined)
   assert.equal((await read({ ...all, ref: full.item.selfRef })).message, undefined)
+  applyChanges(pi, ctx, { changes: [{ op: 'complete', id: 'A' }] })
+  assert.doesNotMatch((await read(all)).message, /All sections included/)
+  applyChanges(pi, ctx, { changes: [{ op: 'reopen', id: 'A' }] })
   const detail = ensureTodo(pi, ctx).active!.tasks[0].detail!
   writeFileSync(detailPath(ctx, detail), 'corrupt')
   const failed = await read(all)
@@ -1267,7 +1268,8 @@ test('已关闭任务需先通过状态工具重开，返工按回执版本逐�
   ] })
   assert.equal((await call(list, {})).message, undefined)
   const done = await call(status, { ...complete, version: initial.version })
-  assert.match((await call(list, {})).message, /todo_status.*pending/)
+  assert.deepEqual(done.applied, [{ ...complete, title: '导出' }])
+  assert.equal((await call(list, {})).message, undefined)
   assert.match((await call(read, { id: 'A' })).message, /todo_status.*pending/)
   assert.doesNotMatch((await call(read, { id: 'B' })).message ?? '', /todo_status.*pending/)
   const changes = [{ op: 'patch', id: 'A', goal: '保留列宽' }]
@@ -1289,7 +1291,9 @@ test('已关闭任务需先通过状态工具重开，返工按回执版本逐�
   assert.equal(result.applied[0].evidence, '复测通过')
   assert.equal((await call(read, { id: 'A' })).item.goal, '保留列宽')
   await call(status, { id: 'B', status: 'cancelled' })
+  assert.equal((await call(list, {})).message, undefined)
   const cancelled = await call(read, { id: 'B' })
+  assert.match(cancelled.message, /todo_status.*pending/)
   assert.match(cancelled.message, /Reopen before handing off selfRef/)
   assert.throws(() => resolveWork(ctx, cancelled.item.selfRef), /removed or outside this branch/)
   await call(status, { status: 'pending', id: 'B' })
@@ -1324,10 +1328,12 @@ test('按 ref 只读当前分支活动清单的来源，区分直接、间接和
     { op: 'add', id: 'B', title: '任务乙', refs: [root, child] },
   ] })
   const { item, message } = await read({ id: 'A' })
-  assert.match(message, /sources\[\]\.ref.*selfRef.*handoff/)
-  assert.doesNotMatch(message, /All local sections/)
   const full = await read({ id: 'A', section: 'all' })
-  assert.match(full.message, /All local sections.*sources\[\]\.ref/)
+  for (const hint of [message, full.message])
+    assert.match(hint, /sources\[\]\.ref alone.*Source IDs are external.*selfRef.*handoff/i)
+  assert.doesNotMatch(message, /All sections included/)
+  assert.match(full.message, /All sections included/)
+  assert.match(full.detailText, /C1[\s\S]*本地限制/)
   assert.equal(item.ref, undefined)
   assert.equal(item.refs, undefined)
   assert.match(item.selfRef, /^work:/)
@@ -1436,7 +1442,7 @@ test('回执逐步记录详情和完成结果，不泄露旧结果', async () =>
   assert.deepEqual(edited.applied.slice(1).map((x: any) => x.text), ['初稿', '修订\n一', '修订二'])
   assert.deepEqual(done.applied.map((x: any) => x.evidence), ['第一次\n通过', '第二次通过'])
   const empty = await write('todo_status', done.version, [complete, reopen, { ...complete, evidence: '  ' }])
-  assert.ok(empty.applied.every((x: any) => !('evidence' in x)))
+  assert.deepEqual(empty.applied, [complete, reopen, complete].map(change => ({ ...change, title: '测试' })))
   assert.equal(ensureTodo(pi, ctx).active!.tasks[0].evidence, undefined)
   const prefix = '字'.repeat(239) + '🐱'
   const full = prefix + '尾'
@@ -1462,7 +1468,8 @@ test('批量压缩省略详情正文和证据，保留操作顺序、标题及�
     ...Array.from({ length: 40 }, () => ({ op: 'add_detail', id: 'T', section: 'constraints', text })),
   ]
   const out = await tools.find(t => t.name === 'todo_edit').execute('write', { version: 0, changes }, undefined, undefined, ctx)
-  const { applied, compact, version } = JSON.parse(out.content[0].text)
+  const edit = JSON.parse(out.content[0].text)
+  const { applied, compact, version } = edit
   assert.equal(compact, true)
   assert.deepEqual(applied.map((x: any) => x.op), changes.map(x => x.op))
   assert.ok(applied.every((x: any) => x.id === 'T' && x.title === '批量'))
@@ -1471,8 +1478,14 @@ test('批量压缩省略详情正文和证据，保留操作顺序、标题及�
   const statuses = Array.from({ length: 50 }, () => ({ id: 'T', status: 'completed', evidence: text }))
   const result = await tools.find(t => t.name === 'todo_status').execute('status', { version, changes: statuses }, undefined, undefined, ctx)
   const receipt = JSON.parse(result.content[0].text)
+  for (const [body, details, completed] of [[edit, out.details, 0], [receipt, result.details, 1]] as const) {
+    assert.deepEqual(body.progress, { total: 1, completed })
+    assert.ok(!('counts' in body) && !('total' in body))
+    assert.equal(details.total, 1)
+    assert.deepEqual(details.counts, { pending: 1 - completed, in_progress: 0, blocked: 0, completed, cancelled: 0 })
+  }
   assert.equal(receipt.compact, true)
-  assert.equal(receipt.applied.length, statuses.length)
-  assert.ok(receipt.applied.every((r: any) => r.op === 'complete' && r.status === 'completed' && r.id === 'T'))
+  assert.deepEqual(receipt.applied, statuses.map(({ id, status }) => ({ id, status, title: '批量' })))
+  assert.deepEqual(result.details.applied.map((r: any) => r.op), statuses.map(() => 'complete'))
   assert.doesNotMatch(result.content[0].text, /长|truncated|evidence/)
 })

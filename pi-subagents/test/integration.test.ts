@@ -423,7 +423,7 @@ test('真实共享目录中的五步委派和可选规划模式集成', { timeou
   const background = await execute('spawn_agent', { role: 'Executor', task: 'continue' })
   await started.promise
   await runtime.session.prompt('/plan start')
-  assert.ok(runtime.session.sessionManager.getBranch().some((e: any) => e.customType === 'pw:plan:v1'))
+  assert.ok(runtime.session.sessionManager.getBranch().some((e: any) => e.customType === 'pw:plan:v2'))
   release.resolve()
   await report(background.id, 'background done')
   assert.equal(readFileSync(join(cwd, 'background.txt'), 'utf8'), 'ok')

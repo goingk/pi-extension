@@ -557,7 +557,7 @@ test('复制分叉：解除执行者绑定并待接手，已完成保留证据�
   assert.equal(ensureTodo(forkPi, forkCtx).active!.listId, forkListId)
 })
 
-test('插件装配：仅注册四个独立工具', async () => {
+test('插件装配：仅注册五个独立工具', async () => {
   const h = makeHost()
   const bus = makeEvents()
   const tools: any[] = []
@@ -576,7 +576,7 @@ test('插件装配：仅注册四个独立工具', async () => {
     },
   }
   todoExtension(pi)
-  assert.deepEqual(tools.map(t => t.name).sort(), ['todo_edit', 'todo_get', 'todo_list', 'todo_status'])
+  assert.deepEqual(tools.map(t => t.name).sort(), ['todo_create', 'todo_edit', 'todo_get', 'todo_list', 'todo_status'])
   const todoCommand = commands.find((c) => c.name === 'todo')
   assert.ok(todoCommand)
   const ctx: any = { sessionManager: h.sm, hasUI: false, mode: 'print' }
@@ -1094,31 +1094,34 @@ test('工具参数按操作校验，旧状态调用拒绝，中文简介可卸�
   registerTools(pi)
   const read = registered.find(t => t.name === 'todo_get')
   const write = registered.find(t => t.name === 'todo_edit')
-  const check = (changes: any[]) => Value.Check(write.parameters, { changes })
-  for (const change of [{ op: 'add', title: 'New' }, { op: 'patch', id: 'X' }]) {
-    assert.equal(check([{ ...change, detail: { acceptance: ['Test'] } }]), change.op === 'add')
-    assert.equal(check([{ ...change, detail: { acceptance: [{ id: 'A2', text: 'Verify' }] } }]), false)
+  const create = registered.find(t => t.name === 'todo_create')
+  const check = (changes: any[]) => Value.Check(write.parameters, { version: 0, changes })
+  const checkCreate = (tasks: any[]) => Value.Check(create.parameters, { tasks })
+  for (const validate of [checkCreate, check]) {
+    const change = validate === checkCreate ? { title: 'New' } : { op: 'patch', id: 'X' }
+    assert.equal(validate([{ ...change, detail: { acceptance: ['Test'] } }]), validate === checkCreate)
+    assert.equal(validate([{ ...change, detail: { acceptance: [{ id: 'A2', text: 'Verify' }] } }]), false)
     const add = { op: 'add', section: 'acceptance', text: 'Verify' }
-    assert.equal(check([{ ...change, detailPatch: [add] }]), false)
-    assert.equal(check([{ ...change, detailPatch: [{ ...add, id: 'A2' }] }]), false)
-    assert.equal(check([{ ...change, detail: { acceptance: [{ id: 'A2' }] } }]), false)
-    assert.equal(check([{ ...change, detail: { unknown: [] } }]), false)
+    assert.equal(validate([{ ...change, detailPatch: [add] }]), false)
+    assert.equal(validate([{ ...change, detailPatch: [{ ...add, id: 'A2' }] }]), false)
+    assert.equal(validate([{ ...change, detail: { acceptance: [{ id: 'A2' }] } }]), false)
+    assert.equal(validate([{ ...change, detail: { unknown: [] } }]), false)
   }
   for (const row of [{ op: 'add' }, { op: 'restore' }, { op: 'patch' }, { op: 'complete' },
     { op: 'start', id: 'X', evidence: 'x' }, { op: 'bogus', id: 'X' }]) assert.equal(check([row]), false)
   assert.equal(check([]), false)
-  const rows = Array(100).fill({ op: 'add', title: '一' })
+  const rows = Array(100).fill({ op: 'patch', id: 'X', title: '一' })
   assert.equal(check(rows), true)
   // The limit applies after consecutive detail edits have been grouped.
-  await assert.rejects(write.execute('limit', { changes: [...rows, rows[0]] }, undefined, undefined, ctx), /Change limit/)
+  await assert.rejects(write.execute('limit', { version: 0, changes: [...rows, rows[0]] }, undefined, undefined, ctx), /Change limit/)
   assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', text: 'Verify' }]), true)
   assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', itemId: 'A1', text: 'Verify' }]), false)
   assert.equal(check([{ op: 'move_detail', id: 'X', section: 'acceptance', to: 'constraints' }]), false)
-  const prepared = write.prepareArguments({ changes: [
-    { op: 'add', id: 'X', title: '用户标题', detail: { constraints: ['原样'] } },
+  const prepared = create.prepareArguments({ tasks: [
+    { id: 'X', title: '用户标题', detail: { constraints: ['原样'] } },
   ] })
-  assert.equal(check(prepared.changes), true)
-  const result = await write.execute('w', prepared, undefined, undefined, ctx)
+  assert.equal(checkCreate(prepared.tasks), true)
+  const result = await create.execute('w', prepared, undefined, undefined, ctx)
   assert.equal(result.details.counts.pending, 1)
   assert.match(result.content[0].text, /用户标题/)
   const output = await read.execute('r', { id: 'X', detail: true }, undefined, undefined, ctx)
@@ -1178,6 +1181,8 @@ test('共同层英文错误映射为中文，用户原文与生成的详情标�
   assert.match(errorZh('Work reference removed or outside this branch ' + ref), /来源不可用/)
   assert.match(errorZh('Expected non-empty text of at most 2000 characters'), /最多 2000/)
   assert.match(errorZh('Item not found in this section'), /没有该条目/)
+  assert.match(errorZh('Invalid create arguments'), /tasks.*标题/)
+  assert.match(errorZh('Missing version'), /版本号/)
 })
 
 test('平铺详情操作与清单更新共享原子批次和变更上限', async () => {
@@ -1189,7 +1194,8 @@ test('平铺详情操作与清单更新共享原子批次和变更上限', async
   const write = registered.find(t => t.name === 'todo_edit')
   const invoke = (changes: unknown[], version?: number) => write.execute('v', { changes, version }, undefined, undefined, ctx)
   const ids = Array.from({ length: 100 }, (_, i) => 't' + i)
-  await invoke(ids.map(id => ({ op: 'add', id, title: id })))
+  const create = registered.find(t => t.name === 'todo_create')
+  await create.execute('new', { tasks: ids.map(id => ({ id, title: id })) }, undefined, undefined, ctx)
   const before = ensureTodo(pi, ctx)
   const batch = ids.flatMap(id => [
     { op: 'patch', id, goal: 'Goal' },
@@ -1263,8 +1269,8 @@ test('已关闭任务需先通过状态工具重开，返工按回执版本逐�
   const write = tools.find(t => t.name === 'todo_edit')
   const status = tools.find(t => t.name === 'todo_status')
   const complete = { status: 'completed', id: 'A', evidence: '通过' }
-  const initial = await call(write, { changes: [
-    { op: 'add', id: 'A', title: '导出' }, { op: 'add', id: 'B', title: '同步' },
+  const initial = await call(tools.find(t => t.name === 'todo_create'), { tasks: [
+    { id: 'A', title: '导出' }, { id: 'B', title: '同步' },
   ] })
   assert.equal((await call(list, {})).message, undefined)
   const done = await call(status, { ...complete, version: initial.version })
@@ -1376,8 +1382,13 @@ test('回执按执行顺序保留改名、目标、详情条目和被删除的�
   pi.registerTool = (tool: any) => tools.push(tool)
   registerTools(pi)
   const tool = tools.find(t => t.name === 'todo_edit')
+  const create = tools.find(t => t.name === 'todo_create')
+  const add = async (title: string, goal?: string) => {
+    const result = await create.execute('create', { tasks: [{ id: 'T', title, goal }] }, undefined, undefined, ctx)
+    return JSON.parse(result.content[0].text)
+  }
+  const first = await add('原任务', '原目标')
   const changes = [
-    { op: 'add', id: 'T', title: '原任务', goal: '原目标' },
     { op: 'patch', id: 'T', title: '  新标题 ', goal: ' 修订\n目标 ' },
     { op: 'add_detail', id: 'T', section: 'constraints', text: '  初稿\r\n正文\u0001 ' },
     { op: 'move_detail', id: 'T', section: 'constraints', itemId: 'C1', to: 'suggestions' },
@@ -1385,13 +1396,13 @@ test('回执按执行顺序保留改名、目标、详情条目和被删除的�
     { op: 'add_detail', id: 'T', section: 'constraints', text: '新增正文' },
     { op: 'patch', id: 'T', goal: '' },
     { op: 'remove', id: 'T' },
-    { op: 'add', id: 'T', title: '复用编号' },
   ]
-  const output = await tool.execute('write', { version: 0, changes }, undefined, undefined, ctx)
-  const { applied } = JSON.parse(output.content[0].text)
+  const output = await tool.execute('write', { version: first.version, changes }, undefined, undefined, ctx)
+  const last = await add('复用编号')
+  const applied = [...first.applied, ...JSON.parse(output.content[0].text).applied, ...last.applied]
   assert.deepEqual(applied.map((x: any) => x.title), ['原任务', ...Array(7).fill('新标题'), '复用编号'])
   assert.deepEqual(applied.slice(2, 6).map((x: any) => x.itemId), ['C1', 'C1', 'C1', 'C2'])
-  assert.deepEqual(applied.map((x: any) => x.op), changes.map(x => x.op))
+  assert.deepEqual(applied.map((x: any) => x.op), ['add', ...changes.map(x => x.op), 'add'])
   assert.equal(applied[0].goal, '原目标')
   assert.equal(applied[1].goal, '修订 目标')
   assert.equal(applied[3].to, 'suggestions')
@@ -1407,11 +1418,11 @@ test('超长回执精简重复的目标，保留所有任务和实际写入的�
   pi.registerTool = (tool: any) => tools.push(tool)
   registerTools(pi)
   const goal = '长'.repeat(1500)
-  const changes = Array.from({ length: 10 }, (_, i) => ({ op: 'add', id: 'T' + i, title: '清单项' + i, goal }))
-  const output = await tools.find(t => t.name === 'todo_edit').execute('write', { changes }, undefined, undefined, ctx)
+  const tasks = Array.from({ length: 10 }, (_, i) => ({ id: 'T' + i, title: '清单项' + i, goal }))
+  const output = await tools.find(t => t.name === 'todo_create').execute('write', { tasks }, undefined, undefined, ctx)
   const result = JSON.parse(output.content[0].text)
   assert.equal(result.compact, true)
-  assert.deepEqual(result.applied.map((r: any) => [r.id, r.title]), changes.map(r => [r.id, r.title]))
+  assert.deepEqual(result.applied.map((r: any) => [r.id, r.title]), tasks.map(r => [r.id, r.title]))
   assert.ok(result.applied.every((r: any) => r.goal === undefined))
   assert.equal(readTodo(pi, ctx, { id: 'T9' }).item?.goal, goal)
 })
@@ -1429,8 +1440,8 @@ test('回执逐步记录详情和完成结果，不泄露旧结果', async () =>
   const item = { id: 'T', section: 'acceptance', itemId: 'A1' }
   const complete = { status: 'completed', id: 'T' }
   const reopen = { status: 'pending', id: 'T' }
-  const edited = await write('todo_edit', 0, [
-    { op: 'add', id: 'T', title: '测试' },
+  const created = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'T', title: '测试' }] })
+  const edited = await write('todo_edit', created.version, [
     { op: 'add_detail', id: 'T', section: item.section, text: '初稿' },
     { op: 'replace_detail', ...item, text: ' 修订\r\n一 ' },
     { op: 'replace_detail', ...item, text: '修订二' },
@@ -1439,7 +1450,7 @@ test('回执逐步记录详情和完成结果，不泄露旧结果', async () =>
     { ...complete, evidence: ' 第一次\r\n通过 ' },
     { ...complete, evidence: '第二次通过' },
   ])
-  assert.deepEqual(edited.applied.slice(1).map((x: any) => x.text), ['初稿', '修订\n一', '修订二'])
+  assert.deepEqual(edited.applied.map((x: any) => x.text), ['初稿', '修订\n一', '修订二'])
   assert.deepEqual(done.applied.map((x: any) => x.evidence), ['第一次\n通过', '第二次通过'])
   const empty = await write('todo_status', done.version, [complete, reopen, { ...complete, evidence: '  ' }])
   assert.deepEqual(empty.applied, [complete, reopen, complete].map(change => ({ ...change, title: '测试' })))
@@ -1463,17 +1474,15 @@ test('批量压缩省略详情正文和证据，保留操作顺序、标题及�
   pi.registerTool = (tool: any) => tools.push(tool)
   registerTools(pi)
   const text = '长'.repeat(300)
-  const changes = [
-    { op: 'add', id: 'T', title: '批量' },
-    ...Array.from({ length: 40 }, () => ({ op: 'add_detail', id: 'T', section: 'constraints', text })),
-  ]
-  const out = await tools.find(t => t.name === 'todo_edit').execute('write', { version: 0, changes }, undefined, undefined, ctx)
+  const created = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'T', title: '批量' }] })
+  const changes = Array.from({ length: 40 }, () => ({ op: 'add_detail', id: 'T', section: 'constraints', text }))
+  const out = await tools.find(t => t.name === 'todo_edit').execute('write', { version: created.version, changes }, undefined, undefined, ctx)
   const edit = JSON.parse(out.content[0].text)
   const { applied, compact, version } = edit
   assert.equal(compact, true)
   assert.deepEqual(applied.map((x: any) => x.op), changes.map(x => x.op))
   assert.ok(applied.every((x: any) => x.id === 'T' && x.title === '批量'))
-  assert.equal(applied[40].itemId, 'C40')
+  assert.equal(applied[39].itemId, 'C40')
   assert.doesNotMatch(out.content[0].text, /长|truncated|evidence/)
   const statuses = Array.from({ length: 50 }, () => ({ id: 'T', status: 'completed', evidence: text }))
   const result = await tools.find(t => t.name === 'todo_status').execute('status', { version, changes: statuses }, undefined, undefined, ctx)

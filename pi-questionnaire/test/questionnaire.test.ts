@@ -590,7 +590,7 @@ test('工具注册为 model-only，并按 mode/no-ui/signal 分流', async () =>
   assert.match(instructions, /2-4/)
   assert.match(instructions, /global notes/)
   assert.match(instructions, /no consent/)
-  assert.doesNotMatch(instructions, /plan_submit|plan_read|todo_update|spawn_agent/)
+  assert.doesNotMatch(instructions, /plan_submit|plan_write|plan_edit|plan_read|todo_update|todo_create|todo_edit|todo_status|spawn_agent/)
   assert.ok(tool.parameters.properties.questions)
 
   // Respect the host's disabled tools, including after a headless run.

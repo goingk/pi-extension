@@ -52,6 +52,8 @@ const ERRORS: Record<string, string> = {
   'Invalid arguments': '参数错误，请核对当前操作的字段和类型',
   'Invalid list arguments': '查看当前清单请用 todo_list({})，读取单项请用 todo_get',
   'Invalid get arguments': '请指定任务 id 或关联来源 ref，可选填 section。查看清单请用 todo_list',
+  'Invalid create arguments': '请在 tasks 数组中提供 1 至 100 个新任务，每项填写标题',
+  'Missing version': '请在最外层提供清单版本号',
   'Invalid status arguments': '请传入任务 id 和 status 或状态变更数组 changes，版本号放在最外层',
   'Only blocked accepts reason': '只有阻塞状态可填写原因 reason',
   'Only completed accepts evidence': '只有完成状态可填写结果 evidence',

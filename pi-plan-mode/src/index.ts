@@ -4,25 +4,17 @@ import type {
   ExtensionCommandContext as Cmd,
 } from '@earendil-works/pi-coding-agent'
 import { Text } from '@earendil-works/pi-tui'
-import { writeFileSync, existsSync, unlinkSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { join, resolve } from 'node:path'
-import {
-  loadState,
-  readDetail,
-  copyDetails,
-  registerCopyHooks,
-  storeDir,
-  publish,
-} from './common/storage.ts'
-import { type Plan, PLAN, begin, history, revise, markdownBody, toMarkdown, check } from './model.ts'
+import { resolve } from 'node:path'
+import { loadState, saveState } from './common/storage.ts'
+import { type Plan, PLAN, begin, history, revise, checkBody, locked, writable } from './model.ts'
 import { permissions, type Permissions } from './permissions.ts'
-import { publishGroups, registerSource, workRef } from './work-refs.ts'
 import { errorZh } from './zh.ts'
-import { attachTools, locked, writable } from './tools.ts'
+import { attachTools } from './tools.ts'
 import { review, updatePanel, type ReviewAction } from './ui.ts'
 
-const HISTORY = 'pw:mode:v1'
+const HISTORY = 'pw:mode:v2'
 const sid = (c: Ctx) => c.sessionManager.getSessionId()
 const cursor = (c: Ctx) => sid(c) + '/' + c.sessionManager.getLeafId()
 const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ')
@@ -30,7 +22,7 @@ const phase = {
   planning: '只读规划',
   ready: '等待审批',
   saved: '已批准 · 未启动',
-  running: '执行中',
+  running: '已请求执行',
   archived: '已归档',
   handoff: '等待交接',
 }
@@ -59,54 +51,14 @@ function panel(ctx: Ctx, p: Plan | undefined, access: Permissions) {
   updatePanel(ctx, 'plan', [
     label,
     clean(p.title || '新计划'),
-    clean(p.goal),
-    ...(p.decisions.length || p.open.length || p.tasks.length
-      ? ['决策 ' + p.decisions.length + ' · 未决 ' + p.open.length + ' · 工作项 ' + p.tasks.length]
-      : []),
-    ...p.open.map((x) => '? ' + clean(x)),
-    ...p.tasks.map((t) => '· ' + t.id + '  ' + clean(t.title)),
     p.status === 'ready' ? '/plan review  审阅与批准' : '/plan  操作菜单',
   ])
 }
-// Bound the serialized message, including escaped user text. Never truncate a requirement.
-const indexBudget = 2700
-function shortIndex(p: Plan) {
-  const globals = {
-    planId: p.planId,
-    revision: p.revision,
-    goal: p.goal,
-    constraints: p.constraints,
-    acceptance: p.acceptance,
-  }
-  const tasks = p.tasks.map((t) => ({
-    id: t.id,
-    title: t.title,
-    goal: t.goal,
-    dependsOn: t.dependsOn,
-    ...(t.detail ? { counts: t.detail.counts } : {}),
-    ref: workRef('plan:' + p.planId, t.id, t.workId),
-  }))
-  const needsBody = !tasks.length || tasks.some(t => !t.counts || !Object.values(t.counts).some(Boolean))
-  const requirements = needsBody ? { body: markdownBody(p), decisions: p.decisions } :
-    { next: 'Body and decisions omitted. Use plan_read({"view":"plan"}) when relevant.' }
-  const full = JSON.stringify({ ...globals, tasks, ...requirements })
-  if (full.length <= indexBudget) return full
-
-  const independent = tasks.filter(t => !t.dependsOn.length)
-  const overview = {
-    taskCount: tasks.length,
-    independentTaskCount: independent.length,
-    next: (tasks.length ? 'Use plan_read({}) for the full index or plan_read({"view":"task","id":"..."}) for details. ' : '') +
-      'Read missing requirements with plan_read({"view":"plan"}) before implementing. ' +
-      'If plan_read is unavailable, pause and tell the user which requirements are missing.',
-  }
-  let summary = { ...globals, ...requirements, ...overview }
-  if (JSON.stringify(summary).length > indexBudget) summary = { ...globals, ...overview }
-  const compact = JSON.stringify(summary)
-  if (compact.length > indexBudget) return JSON.stringify({ ...overview, title: p.title })
-  if (!independent.length) return compact
-  const preview = JSON.stringify({ ...summary, sampleIndependentTasks: independent.slice(0, 3) })
-  return preview.length <= indexBudget ? preview : compact
+// Keep short plans inline. A partial document could silently omit a constraint.
+function launchNote(p: Plan) {
+  if (p.body.length <= 2700) return p.body
+  return 'Read the complete approved Markdown with plan_read({}) before implementing. ' +
+    'If plan_read is unavailable, pause and tell the user the plan is missing.'
 }
 const planningNote = 'Planning only. Investigate, discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria when relevant. Delegate only read-only research. Do not implement until the user approves and starts the plan.'
 
@@ -126,7 +78,7 @@ function contextNote(c: Ctx, p: Plan | undefined) {
     if (p.status === 'running')
       content =
         'Approved plan started. Get reapproval before changing goals, constraints or acceptance criteria.\n' +
-        shortIndex(p)
+        launchNote(p)
     else if (writable(p)) content = planningNote
     else content = 'Approved and saved. Await user start before implementing or delegating.'
   }
@@ -135,45 +87,37 @@ function contextNote(c: Ctx, p: Plan | undefined) {
 
 export default function planMode(pi: ExtensionAPI) {
   let busy = false
-  const actionType = 'pw:plan:action'
+  const actionType = 'pw:plan:action:v2'
+  // Pi sends custom messages to the model even when display is false. Retired
+  // planning and launch instructions must not run in a newly unrestricted session.
+  pi.on('context', ({ messages }) => {
+    const filtered = messages.filter(m => m.role !== 'custom' ||
+      (m.customType !== 'pw:mode:v1' && m.customType !== 'pw:plan:action'))
+    if (filtered.length !== messages.length) return { messages: filtered }
+  })
   pi.registerMessageRenderer?.<{ label: string }>(actionType, (message) => new Text(message.details?.label ?? '规划操作', 0, 0))
   function request(content: string, label: string) {
     if (!pi.registerMessageRenderer) return pi.sendUserMessage(content)
     pi.sendMessage({ customType: actionType, content, display: true, details: { label } }, { triggerTurn: true })
   }
   const access = permissions(pi)
-  registerSource(pi, 'plan')
-  registerCopyHooks(pi, errorZh)
   function refresh(c: Ctx, p?: Plan) {
     access.refresh(c, locked(p), !!p && p.status !== 'archived', writable(p))
   }
-  function publishApproved(c: Ctx, p: Plan | undefined, save = false) {
-    const active = p?.approved && p.approvalId && p.status !== 'archived'
-    if (!active && !save) return
-    const groups = active ? [{
-      group: 'plan:' + p.planId,
-      items: p.tasks.map((task) => ({
-        ...task,
-        globalGoal: p.goal,
-        constraints: [...p.constraints, ...p.acceptance.map((item) => 'Global acceptance: ' + item)],
-        acceptanceCount: p.acceptance.length,
-        revision: p.revision,
-      })),
-    }] : []
-    publishGroups(pi, c, groups, save ? { key: PLAN, value: p } : undefined)
+  function refreshView(c: Ctx, p?: Plan) {
+    refresh(c, p)
+    try {
+      panel(c, p, access)
+    } catch {
+      // An unavailable terminal widget must not turn a committed write into a failed call.
+    }
   }
   function put(c: Ctx, p: Plan) {
     p.owner = sid(c)
-    publishApproved(c, p, true)
-    refresh(c, p)
-    panel(c, p, access)
+    saveState(pi, c, PLAN, p)
+    refreshView(c, p)
   }
-  const restore = (_: unknown, c: Ctx) => {
-    const p = current(c)
-    publishApproved(c, p)
-    refresh(c, p)
-    panel(c, p, access)
-  }
+  const restore = (_: unknown, c: Ctx) => refreshView(c, current(c))
   pi.on('session_start', restore)
   pi.on('session_tree', restore)
   pi.on('session_shutdown', (_e, c) => {
@@ -209,37 +153,16 @@ export default function planMode(pi: ExtensionAPI) {
   })
   attachTools(pi, current, put, access)
   function inspect(p: Plan, c: Ctx, readOnly = false) {
-    return review(
-      c,
-      {
-        ...p,
-        title: p.title || '新计划',
-        decisions: p.decisions.map((d) => (d.source ? { ...d, text: d.text + '\n来源 ' + d.source } : d)),
-        body: [
-          markdownBody(p),
-          ...(p.constraints.length ? ['\n全局约束', ...p.constraints] : []),
-          ...(p.open.length ? ['\n待确认', ...p.open] : []),
-        ].join('\n'),
-      },
-      (taskId) => {
-        const d = p.tasks.find((t) => t.id === taskId)?.detail
-        if (!d) return '无详细条目'
-        try {
-          return readDetail(c, d)
-        } catch (e: any) {
-          return errorZh(e.message)
-        }
-      },
-      readOnly,
-    )
+    return review(c, { title: p.title || '新计划', revision: p.revision, body: p.body, approved: p.approved }, readOnly)
   }
   const verify = (c: Ctx, stamp: string) => {
     if (cursor(c) !== stamp || !c.isIdle()) throw Error('会话或方案在审阅期间已变化，请重新打开 /plan review')
   }
   async function exportPlan(c: Ctx, p: Plan, file: string) {
     const path = resolve(c.cwd, file.trim().replace(/^"(.*)"$/, '$1') || 'PLAN.md')
-    writeFileSync(path, toMarkdown(c, p, true), { encoding: 'utf8', flag: 'wx' })
-    notify(c, '已导出方案和任务详情到 ' + path)
+    checkBody(p.body)
+    writeFileSync(path, p.body, { encoding: 'utf8', flag: 'wx' })
+    notify(c, '已导出方案到 ' + path)
   }
   async function launch(c: Cmd, p: Plan, fresh: boolean) {
     if (!p.approved || !p.approvalId) throw Error('当前方案尚未批准')
@@ -247,15 +170,13 @@ export default function planMode(pi: ExtensionAPI) {
       notify(c, '此版本已经开始执行')
       return
     }
-    check(c, p)
+    checkBody(p.body)
     if (fresh) {
-      const from = sid(c),
-        ticket = randomUUID()
+      const ticket = randomUUID()
       const ret = await c.newSession({
         parentSession: c.sessionManager.getSessionFile(),
         async setup(sm) {
           const to = sm.getSessionId()
-          copyDetails(p, from, to)
           const target: Plan = {
             ...p,
             owner: to,
@@ -263,12 +184,6 @@ export default function planMode(pi: ExtensionAPI) {
             handoff: ticket,
             previous: undefined,
           }
-          // Pi may not persist custom entries until the first user message.
-          publish(
-            storeDir(to),
-            'handoff.json',
-            JSON.stringify({ source: from, target: to, approval: p.approvalId, ticket }),
-          )
           sm.appendCustomEntry(PLAN, { pw: 1, owner: to, value: target })
         },
         async withSession(next) {
@@ -279,7 +194,12 @@ export default function planMode(pi: ExtensionAPI) {
       return
     }
     put(c, { ...p, owner: sid(c), status: 'running', handoff: undefined })
-    request('Start approved plan v' + p.revision + '.', '开始执行已批准的方案 v' + p.revision)
+    try {
+      request('Start approved plan v' + p.revision + '.', '开始执行已批准的方案 v' + p.revision)
+    } catch {
+      put(c, { ...p, status: 'saved', handoff: undefined })
+      throw Error('未能发送启动请求。方案已保存，请重新启动。')
+    }
   }
   async function accept(c: Cmd, p: Plan, action: ReviewAction, stamp: string) {
     if (action === 'back') return
@@ -287,14 +207,14 @@ export default function planMode(pi: ExtensionAPI) {
     if (action === 'export') return exportPlan(c, p, '')
     if (action === 'revise') {
       put(c, revise(p))
-      notify(c, '继续讨论，原获批版本保持有效')
+      notify(c, '已返回草稿，可继续修改')
       return
     }
     if (!c.hasUI || !['ready', 'saved', 'handoff'].includes(p.status))
       throw Error('请先完成方案并在交互界面审阅')
-    check(c, p)
+    checkBody(p.body)
     if (!p.approved) {
-      p = { ...p, approvalId: randomUUID(), approved: true, status: 'saved' }
+      p = { ...p, approvalId: randomUUID(), approved: true, status: 'saved', previous: undefined }
       put(c, p)
     }
     if (action === 'save') {
@@ -310,7 +230,15 @@ export default function planMode(pi: ExtensionAPI) {
     }
     busy = true
     try {
-      if (!c.isIdle()) await c.waitForIdle()
+      if (!c.isIdle()) {
+        // A direct approval must apply to the document visible when the user
+        // invoked the command, never to a later edit made during a streamed turn.
+        if (/^(approve|save)(?:\s|$)/.test(input.trim())) {
+          notify(c, '本轮仍在进行，结束后请用 /plan review 审阅最新方案。', 'warning')
+          return
+        }
+        await c.waitForIdle()
+      }
       let p = current(c)
       let raw = input.trim(),
         stamp = cursor(c)
@@ -322,16 +250,17 @@ export default function planMode(pi: ExtensionAPI) {
         }
         const choices: Record<string, string> = {}
         if (p?.status === 'planning') choices['请求定稿'] = 'finalize'
-        if (p?.status === 'ready') choices['统一审阅与批准'] = 'review'
+        if (p?.status === 'ready') choices['审阅与批准'] = 'review'
         if (p?.status === 'saved' || p?.status === 'handoff') {
           choices['在当前会话执行'] = 'implement'
           choices['在新会话执行'] = 'fresh'
         }
         if (p && p.status !== 'archived') {
-          choices['查看方案与详情'] = 'show'
+          choices['查看方案'] = 'show'
           if (p.status !== 'planning') choices['修订方案'] = 'revise'
           choices['导出到 PLAN.md'] = 'export'
-          choices['结束当前计划并归档'] = 'exit'
+          if (!p.approved && p.previous) choices['取消修订并恢复原批准版本'] = 'exit'
+          choices['结束当前计划并归档'] = 'archive'
         }
         choices['历史批准版本'] = 'history'
         choices['规划工具与技能权限'] = 'settings'
@@ -367,11 +296,16 @@ export default function planMode(pi: ExtensionAPI) {
         return
       }
       if (['off', 'exit', 'archive'].includes(op)) {
-        if (p) {
-          const previous = p.previous
-          const prior =
-            op !== 'archive' && !p.approved && previous && history(c).find((h) => h.approvalId === previous)
-          put(c, prior || { ...p, status: 'archived', handoff: undefined })
+        if (p && p.status !== 'archived') {
+          const previous = op !== 'archive' && !p.approved && p.previous
+          const prior = previous && history(c).find(h => h.approvalId === previous)
+          if (prior) {
+            // Restoring a document must never resurrect a handoff ticket from another session.
+            put(c, { ...prior, status: prior.status === 'running' ? 'running' : 'saved', handoff: undefined })
+            notify(c, '已取消修订并恢复原批准版本')
+            return
+          }
+          put(c, { ...p, status: 'archived', handoff: undefined, previous: undefined })
         }
         notify(c, '已退出本次规划，历史记录保留')
         return
@@ -413,10 +347,7 @@ export default function planMode(pi: ExtensionAPI) {
       if (op === 'receive') {
         if (!arg || p.status !== 'handoff' || p.handoff !== arg || p.owner !== sid(c))
           throw Error('交接标记无效或已经使用')
-        await launch(c, p, false)
-        const file = join(storeDir(sid(c)), 'handoff.json')
-        if (current(c)?.status === 'running' && existsSync(file)) unlinkSync(file)
-        return
+        return await launch(c, p, false)
       }
       if (op === 'export') {
         await exportPlan(c, p, arg)
@@ -433,7 +364,7 @@ export default function planMode(pi: ExtensionAPI) {
         return
       }
       if (!c.hasUI) {
-        notify(c, p.title + ' · ' + phase[p.status] + ' · ' + p.tasks.length + ' 项')
+        notify(c, (p.title || '新计划') + ' · ' + phase[p.status])
         return
       }
       if (op === 'show' || p.status === 'planning' || p.status === 'running') {
@@ -459,5 +390,5 @@ export default function planMode(pi: ExtensionAPI) {
       busy = false
     }
   }
-  pi.registerCommand('plan', { description: '规划、统一审阅、保存与执行 · /plan help', handler: command })
+  pi.registerCommand('plan', { description: '规划、审阅、保存与执行 · /plan help', handler: command })
 }

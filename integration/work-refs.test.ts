@@ -3,11 +3,10 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { harness, home } from './harness.ts'
-import { makeDetail, detailPath, digest, publish, storeDir } from '../pi-plan-mode/src/common/storage.ts'
-import * as planStorage from '../pi-plan-mode/src/common/storage.ts'
-import * as todoStorage from '../pi-todo-list/src/common/storage.ts'
-import { publishGroup, registerSource, workRef } from '../pi-plan-mode/src/work-refs.ts'
-import { resolveWork, readWork, registerSource as bindReader } from '../pi-todo-list/src/work-refs.ts'
+import {
+  makeDetail, detailPath, digest, publish, storeDir, readDetail, readModelDetail, patchDetail, readDocument,
+} from '../pi-todo-list/src/common/storage.ts'
+import { publishGroup, registerSource, workRef, resolveWork, readWork } from '../pi-todo-list/src/work-refs.ts'
 import { expandWork } from '../pi-subagents/src/work-refs.ts'
 import { applyChanges, ensureTodo, readTodo, STATE_KEY } from '../pi-todo-list/src/core.ts'
 
@@ -50,7 +49,7 @@ test('one session entry commits list changes, publication and retirement togethe
 })
 
 test('standalone packages implement the same branch-local reference format', () => {
-  const files = ['pi-plan-mode', 'pi-todo-list', 'pi-subagents'].map((p) =>
+  const files = ['pi-todo-list', 'pi-subagents'].map((p) =>
     readFileSync('../' + p + '/src/work-refs.ts', 'utf8'),
   )
   assert.equal(new Set(files).size, 1)
@@ -62,18 +61,15 @@ test('legacy detail files keep their fingerprints, language and section boundari
   const raw = '# 任务详情\n\n## 必须遵守\n\n- **C1** · 原文\n  ## 验收细节\n\n## 实现建议\n\n（无）\n\n## 验收细节\n\n- **A1** · old\n'
   const detail = { revision: 4, hash: digest(raw), counts: { constraints: 1, suggestions: 0, acceptance: 1 }, refs: [] }
   publish(storeDir(a.sm.getSessionId()), detail.hash + '.md', raw)
-  for (const storage of [planStorage, todoStorage]) {
-    assert.equal(storage.readDetail(a.ctx, detail), raw)
-    assert.match(storage.readModelDetail(a.ctx, detail), /^# Task details\n\n## Constraints/)
-    const patch = { op: 'replace', section: 'acceptance', id: 'A1', text: 'old' } as const
-    assert.equal(storage.patchDetail(a.ctx, detail, [patch]), detail)
-    const next = storage.patchDetail(a.ctx, detail, [{ ...patch, text: 'new\u2028line\u2029paragraph' }])
-    if (storage === planStorage) assert.equal(next.revision, 5)
-    else assert.equal(Object.hasOwn(next, 'revision'), false)
-    assert.equal(storage.readDocument(a.ctx, next).acceptance[0].text, 'new\u2028line\u2029paragraph')
-    assert.match(readFileSync(detailPath(a.ctx, next), 'utf8'), /^# Task details[\s\S]*new/)
-    assert.equal(readFileSync(detailPath(a.ctx, detail), 'utf8'), raw)
-  }
+  assert.equal(readDetail(a.ctx, detail), raw)
+  assert.match(readModelDetail(a.ctx, detail), /^# Task details\n\n## Constraints/)
+  const patch = { op: 'replace', section: 'acceptance', id: 'A1', text: 'old' } as const
+  assert.equal(patchDetail(a.ctx, detail, [patch]), detail)
+  const next = patchDetail(a.ctx, detail, [{ ...patch, text: 'new\u2028line\u2029paragraph' }])
+  assert.equal(Object.hasOwn(next, 'revision'), false)
+  assert.equal(readDocument(a.ctx, next).acceptance[0].text, 'new\u2028line\u2029paragraph')
+  assert.match(readFileSync(detailPath(a.ctx, next), 'utf8'), /^# Task details[\s\S]*new/)
+  assert.equal(readFileSync(detailPath(a.ctx, detail), 'utf8'), raw)
   const item = {
     id: 'T1', title: 'Example', globalGoal: '独立任务清单', constraints: ['全局验收：Verify'], detail, revision: 1,
   }
@@ -81,7 +77,7 @@ test('legacy detail files keep their fingerprints, language and section boundari
     pw: 1, owner: a.sm.getSessionId(), value: { group: 'todo:legacy', items: [item] },
   })
   const ref = workRef('todo:legacy', 'T1')
-  assert.equal(readWork(a.ctx, ref), planStorage.readModelDetail(a.ctx, detail))
+  assert.equal(readWork(a.ctx, ref), readModelDetail(a.ctx, detail))
   assert.equal(readWork(a.ctx, ref, 'acceptance').trim(), '## Acceptance\n\n- **A1** · old')
   const [handoff] = expandWork(a.ctx, [ref])
   assert.equal(handoff.globalGoal, 'Independent tasks')
@@ -105,7 +101,7 @@ test('offline references support per-section reads, deduplication, branch isolat
     api = pi
     registerSource(pi, 'fixture')
   }
-  const consumer = (pi) => bindReader(pi, '')
+  const consumer = (pi) => registerSource(pi, '')
   const a = await harness([source, consumer])
   const info = {
     id: 'A',

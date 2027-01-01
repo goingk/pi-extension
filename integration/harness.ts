@@ -9,35 +9,18 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { after } from 'node:test'
-import { loadState } from '../pi-plan-mode/src/common/storage.ts'
-import { PLAN } from '../pi-plan-mode/src/model.ts'
-
 export const home = mkdtempSync(join(tmpdir(), 'pw-session-'))
 process.env.PI_CODING_AGENT_DIR = home
 
 after(() => rmSync(home, { recursive: true, force: true }))
 
 export const sample = {
-  title: '登录',
-  goal: '完成迭代',
-  body: '技术路线',
-  constraints: ['兼容现存 API'],
-  acceptance: ['完成集成'],
-  decisions: [
-    { id: 'D1', text: '并发10' },
-    { id: 'D2', ref: 'D1' },
-  ],
-  tasks: [
-    { id: 'T1', title: '令牌', details: { constraints: ['独有标记1'], acceptance: [{ ref: 'D1' }] } },
-    { id: 'T2', title: '兄弟', details: { suggestions: ['独有标记2'], acceptance: ['本地验证'] } },
-    {
-      id: 'T3',
-      title: '登录接口',
-      dependsOn: ['T1'],
-      details: { constraints: [{ ref: 'D2' }], acceptance: ['独有标记3'] },
-    },
-  ],
+  body: '# 登录\n\n技术路线：并发10，兼容现存 API。\n\n- [ ] 令牌（独有标记1）\n- [ ] 登录接口',
   status: 'ready',
+}
+
+export function currentPlan({ sessionManager }) {
+  return sessionManager.getBranch().findLast((e) => e.type === 'custom' && e.customType === 'pw:plan:v2')?.data.value
 }
 
 export async function harness(factories, sm = SessionManager.inMemory(home), start = true, dir?) {
@@ -119,7 +102,7 @@ export async function harness(factories, sm = SessionManager.inMemory(home), sta
     command,
     events,
     append,
-    plan: () => loadState(ctx, PLAN),
+    plan: () => currentPlan(ctx),
     errors: () => notices.filter((n) => n.level === 'error'),
   }
   if (start) await fire('session_start', { reason: 'startup' })

@@ -15,12 +15,12 @@ const forbidden = [
   { op: 'archive' }, { op: 'clear' }, { op: 'restore', listId: 'old' },
 ]
 
-test('四工具声明保持精简，序列化后的枚举和操作字段仍受约束', () => {
+test('五工具声明保持精简，序列化后的枚举和操作字段仍受约束', () => {
   const tools: any[] = []
   registerTools({ registerTool(t: any) { tools.push(t) } } as any)
   const declarations = tools.map(({ name, description, parameters }) => JSON.stringify({ name, description, parameters }))
   const size = declarations.reduce((total, text) => total + text.length, 0)
-  assert.ok(size <= 4300, 'Tool declaration characters: ' + size)
+  assert.ok(size <= 4600, 'Tool declaration characters: ' + size)
   const schemas = new Map(declarations.map(text => {
     const { name, parameters } = JSON.parse(text)
     return [name, parameters]
@@ -48,10 +48,16 @@ test('四工具声明保持精简，序列化后的枚举和操作字段仍受�
   assert.doesNotMatch(declarations.join(''), /verifiedVersions|reviews|re-verification|includeHistory/)
   const edit = schemas.get('todo_edit')
   const move = { op: 'move_detail', id: 'T1', section: 'constraints', itemId: 'C1', to: 'acceptance' }
-  assert.equal(Value.Check(edit, { changes: [move] }), true)
+  assert.equal(Value.Check(edit, { changes: [move] }), false)
+  assert.equal(Value.Check(edit, { version: 1, changes: [move] }), true)
+  const create = schemas.get('todo_create')
+  const row = { title: 'New' }
+  assert.equal(Value.Check(create, { tasks: [row] }), true)
+  assert.equal(Value.Check(create, { tasks: [{ ...row, op: 'add' }] }), false)
+  assert.equal(Value.Check(edit, { version: 1, changes: [{ ...row, op: 'add' }] }), false)
   for (const row of [...forbidden, { ...move, to: 'all' }, { ...move, op: 'remove_detail' }, { ...move, op: 'move' },
     { op: 'patch', id: 'T1', status: 'pending' }])
-    assert.equal(Value.Check(edit, { changes: [row] }), false)
+    assert.equal(Value.Check(edit, { version: 1, changes: [row] }), false)
 })
 
 function createCaller(raw = false, { withHistory = false, allowRecovery = true } = {}) {
@@ -84,11 +90,65 @@ function createCaller(raw = false, { withHistory = false, allowRecovery = true }
   }
 }
 
+test('仅开放创建工具即可顺序建单和追加，无需内部调用其他工具', async () => {
+  const sm = SessionManager.inMemory(process.cwd())
+  let create: any
+  const pi = {
+    on() {}, events: { emit() {} },
+    registerTool(tool: any) { if (tool.name === 'todo_create') create = tool },
+    getActiveTools: () => ['todo_create'],
+    appendEntry: (key: string, data: unknown) => sm.appendCustomEntry(key, data),
+  } as any
+  registerTools(pi)
+  assert.equal(create.executionMode, 'sequential')
+  const ctx = { sessionManager: sm, hasUI: false }
+  const add = (title: string) => create.execute('new', { tasks: [{ title }] }, undefined, undefined, ctx)
+  const first = await add('Build')
+  const second = await add('Check')
+  assert.equal(first.details.listId, second.details.listId)
+  assert.equal(second.details.total, 2)
+  assert.notEqual(first.details.applied[0].id, second.details.applied[0].id)
+})
+
 for (const raw of [true, false]) {
   const path = raw ? 'execute' : 'SDK'
+  test(path + ' 创建只接受任务数组，不能越权编辑、变更状态或混批', async () => {
+    const call = createCaller(raw)
+    const parent = { id: 'P', title: 'Parent' }
+    const tasks = [parent]
+    for (const args of [{}, parent, { tasks: parent }, { tasks: [] }, { tasks, version: 0 },
+      { tasks, changes: [] }, { tasks: Array(101).fill({ title: 'New' }) }])
+      await assert.rejects(call('todo_create', args))
+    for (const fields of [{ op: 'add' }, { op: 'patch' }, { op: 'remove' }, { status: 'pending' },
+      { status: 'completed' }, { evidence: 'Done' }, { detailPatch: [] }, { version: 0 }])
+      await assert.rejects(call('todo_create', { tasks: [parent, { title: 'Next', ...fields }] }))
+    await assert.rejects(call('todo_create', { tasks: [parent, { title: 'Bad', dependsOn: ['X'] }] }), /Change 2/)
+    assert.equal((await call('todo_list', {})).version, 0)
+    const created = await call('todo_create', { tasks: [
+      parent, { id: 'A', title: 'First', parentId: 'P' },
+      { title: 'Second', parentId: 'P', dependsOn: ['A'], detail: { constraints: ['Offline'] } },
+    ] })
+    assert.equal(created.version, 1)
+    assert.deepEqual(created.progress, { total: 3, completed: 0 })
+    const id = created.applied[2].id
+    assert.ok(id)
+    assert.match((await call('todo_get', { id, section: 'all' })).detailText, /Offline/)
+    assert.ok(created.applied.every((r: any) => r.status === 'pending' && r.op === 'add'))
+    const before = await call('todo_list', {})
+    const patch = { op: 'patch', id: 'P', title: 'Renamed' }
+    const add = { op: 'add', title: 'Extra' }
+    for (const changes of [[add], [patch, add], [add, patch]])
+      await assert.rejects(call('todo_edit', { version: created.version, changes }), /todo_create/)
+    await assert.rejects(call('todo_create', { tasks: [{ title: 'Extra' }, { ...parent, title: 'Renamed' }] }), /Task id exists/)
+    assert.deepEqual(await call('todo_list', {}), before)
+    const next = await call('todo_create', { tasks: [{ title: 'Extra', dependsOn: [id] }] })
+    assert.equal(next.version, 2)
+    assert.deepEqual(next.progress, { total: 4, completed: 0 })
+  })
+
   test(path + ' 编辑工具拒绝旧操作、状态和管理字段，批次中途失败不写入', async () => {
     const call = createCaller(raw)
-    const { version } = await call('todo_edit', { changes: [{ op: 'add', id: 'T1', title: 'Publish' }] })
+    const { version } = await call('todo_create', { tasks: [{ id: 'T1', title: 'Publish' }] })
     const before = await call('todo_list', {})
     const patch = { op: 'patch', id: 'T1', title: 'Rename' }
     const reject = (row: object) => assert.rejects(call('todo_edit', { version, changes: [patch, row] }), JSON.stringify(row))
@@ -109,12 +169,12 @@ for (const raw of [true, false]) {
     for (const bad of [true, 1.9, '1.9', '1', null, Number.MAX_SAFE_INTEGER + 1])
       await assert.rejects(call('todo_edit', { version: bad, changes: [patch] }), /Invalid version/)
     for (const value of [false, 1, null, { text: 'not a string' }]) {
-      await reject({ op: 'add', title: 'Extra', detail: { constraints: [value] } })
+      await assert.rejects(call('todo_create', { tasks: [{ title: 'Extra', detail: { constraints: [value] } }] }))
       await reject({ op: 'add_detail', id: 'T1', section: 'constraints', text: value })
       await reject({ ...patch, goal: value })
       await assert.rejects(call('todo_status', { ...complete, evidence: value }))
     }
-    await reject({ op: 'add', title: 'Extra', detail: { constraints: 'one' } })
+    await assert.rejects(call('todo_create', { tasks: [{ title: 'Extra', detail: { constraints: 'one' } }] }))
     await assert.rejects(call('todo_status', { ...complete, reviews: [{ ref: 'work:x', version: 'x', evidence: 'ok' }] }))
     await assert.rejects(call('todo_status', { ...complete, verifiedVersions: {} }))
     assert.deepEqual(await call('todo_list', {}), before)
@@ -124,8 +184,8 @@ for (const raw of [true, false]) {
 
   test(path + ' 清单和单项读取互不越界，空选择器不能退回清单', async () => {
     const call = createCaller(raw, { withHistory: true })
-    await call('todo_edit', { changes: [
-      { op: 'add', id: 'A', title: 'Publish' }, { op: 'add', id: 'B', title: 'Verify' },
+    await call('todo_create', { tasks: [
+      { id: 'A', title: 'Publish' }, { id: 'B', title: 'Verify' },
     ] })
     const index = await call('todo_list', {})
     assert.equal(index.history, undefined)
@@ -152,8 +212,8 @@ for (const raw of [true, false]) {
 
   test(path + ' 状态工具只接受状态变更，拒绝错配字段、嵌套版本和类型转换', async () => {
     const call = createCaller(raw)
-    await call('todo_edit', { changes: [
-      { op: 'add', id: 'A', title: 'Publish' }, { op: 'add', id: '1', title: 'Numeric ID' },
+    await call('todo_create', { tasks: [
+      { id: 'A', title: 'Publish' }, { id: '1', title: 'Numeric ID' },
     ] })
     const before = await call('todo_list', {})
     const start = { id: 'A', status: 'in_progress' }
@@ -185,9 +245,9 @@ for (const raw of [true, false]) {
 
 test('取消父项不改变已完成子项，恢复父项后可继续交接', async () => {
   const call = createCaller()
-  await call('todo_edit', { changes: [
-    { op: 'add', id: 'P', title: '发布' },
-    { op: 'add', id: 'C', title: '编译', parentId: 'P' },
+  await call('todo_create', { tasks: [
+    { id: 'P', title: '发布' },
+    { id: 'C', title: '编译', parentId: 'P' },
   ] })
   await call('todo_status', { changes: [
     { id: 'C', status: 'completed', evidence: '通过' }, { id: 'P', status: 'cancelled' },
@@ -206,8 +266,8 @@ test('取消父项不改变已完成子项，恢复父项后可继续交接', as
 
 test('状态单项和有序批次共享版本，失败回滚，覆盖结果需要当前版本', async () => {
   const call = createCaller()
-  const { version } = await call('todo_edit', { changes: [
-    { op: 'add', id: 'A', title: 'Publish' }, { op: 'add', id: 'B', title: 'Verify' },
+  const { version } = await call('todo_create', { tasks: [
+    { id: 'A', title: 'Publish' }, { id: 'B', title: 'Verify' },
   ] })
   const status = (input: object) => call('todo_status', input)
   const get = () => call('todo_get', { id: 'A', section: 'all' })
@@ -242,9 +302,9 @@ test('状态单项和有序批次共享版本，失败回滚，覆盖结果需�
 
 test('状态批次按顺序校验前置，最多提交 100 项且失败时不留中间状态', async () => {
   const call = createCaller()
-  await call('todo_edit', { changes: [
-    { op: 'add', id: 'A', title: 'Build' },
-    { op: 'add', id: 'B', title: 'Deploy', dependsOn: ['A'] },
+  await call('todo_create', { tasks: [
+    { id: 'A', title: 'Build' },
+    { id: 'B', title: 'Deploy', dependsOn: ['A'] },
   ] })
   const before = await call('todo_list', {})
   const begin = { id: 'A', status: 'in_progress' }
@@ -278,9 +338,9 @@ test('状态批次按顺序校验前置，最多提交 100 项且失败时不留
 
 test('已知编号直接取版本后，无关修改不阻止写入，同一目标冲突返回最新内容', async () => {
   const call = createCaller()
-  await call('todo_edit', { changes: [
-    { op: 'add', id: 'A', title: 'Publish' },
-    { op: 'add', id: 'B', title: 'Unrelated' },
+  await call('todo_create', { tasks: [
+    { id: 'A', title: 'Publish' },
+    { id: 'B', title: 'Unrelated' },
   ] })
   const first = await call('todo_get', { id: 'A' })
   assert.equal(first.item.id, 'A')
@@ -320,7 +380,7 @@ test('已知编号直接取版本后，无关修改不阻止写入，同一目�
 test('已知编号时用单项版本连续移动和删除详情，回执可定位条目并用于后续写入', async () => {
   const call = createCaller()
   const id = 'R4'
-  await call('todo_edit', { changes: [{ op: 'add', id, title: '导出', detail: {
+  await call('todo_create', { tasks: [{ id, title: '导出', detail: {
     constraints: ['保持列序'], suggestions: ['冻结表头', '保留前导零', '自动打开文件', '标注单位'],
   } }] })
   const read = () => call('todo_get', { id, section: 'all' })
@@ -343,10 +403,10 @@ test('已知编号时用单项版本连续移动和删除详情，回执可定�
 
 test('模型索引省略空字段、示例及内部元数据，保留目标、父任务和前置', async () => {
   const call = createCaller()
-  await call('todo_edit', { changes: [
-    { op: 'add', id: 'P', title: 'Release' },
-    { op: 'add', id: 'A', title: 'Prepare' },
-    { op: 'add', id: 'X', title: 'Publish', goal: 'Ship', parentId: 'P', dependsOn: ['A'] },
+  await call('todo_create', { tasks: [
+    { id: 'P', title: 'Release' },
+    { id: 'A', title: 'Prepare' },
+    { id: 'X', title: 'Publish', goal: 'Ship', parentId: 'P', dependsOn: ['A'] },
   ] })
   const index = await call('todo_list', {})
   assert.deepEqual(index.progress, { total: 3, completed: 0 })
@@ -355,8 +415,8 @@ test('模型索引省略空字段、示例及内部元数据，保留目标、�
   assert.equal(index.items[2].goal, 'Ship')
   assert.equal(index.items[2].parentId, 'P')
   assert.deepEqual(index.items[2].dependsOn, ['A'])
-  await assert.rejects(call('todo_edit', { changes: [
-    { op: 'add', id: 'Y', title: 'Verify', detail: { goal: 'Invalid' } },
+  await assert.rejects(call('todo_create', { tasks: [
+    { id: 'Y', title: 'Verify', detail: { goal: 'Invalid' } },
   ] }), /goal next to title/)
   await assert.rejects(call('todo_edit', { version: index.version, changes: [
     { op: 'patch', id: 'X', refs: ['A'] },
@@ -372,7 +432,7 @@ test('模型索引省略空字段、示例及内部元数据，保留目标、�
 
 test('跨多次无关编辑允许显式版本继续使用，整批任一目标有变化则全部拒绝', async () => {
   const call = createCaller()
-  const { version } = await call('todo_edit', { changes: ['A', 'B', 'C'].map(id => ({ op: 'add', id, title: id })) })
+  const { version } = await call('todo_create', { tasks: ['A', 'B', 'C'].map(id => ({ id, title: id })) })
   for (const title of ['First', 'Second'])
     await call('todo_edit', { version: (await call('todo_list', {})).version, changes: [{ op: 'patch', id: 'B', title }] })
   const batch = ['A', 'C'].map(id => ({ id, status: 'in_progress' }))
@@ -387,19 +447,19 @@ test('跨多次无关编辑允许显式版本继续使用，整批任一目标�
   assert.deepEqual(before.items.map((t: any) => t.status), ['in_progress', 'pending', 'in_progress'])
 })
 
-test('新增、删除和关系变更仍严格校验显式版本，祖先和前置变更也会阻止旧写入', async () => {
+test('删除和关系变更仍严格校验显式版本，祖先和前置变更也会阻止旧写入', async () => {
   const call = createCaller()
-  const { version } = await call('todo_edit', { changes: [
-    { op: 'add', id: 'D', title: '前置' },
-    { op: 'add', id: 'P', title: '父项', dependsOn: ['D'] },
-    { op: 'add', id: 'C', title: '子项', parentId: 'P' },
-    { op: 'add', id: 'X', title: '独立项' },
+  const { version } = await call('todo_create', { tasks: [
+    { id: 'D', title: '前置' },
+    { id: 'P', title: '父项', dependsOn: ['D'] },
+    { id: 'C', title: '子项', parentId: 'P' },
+    { id: 'X', title: '独立项' },
   ] })
   const next = await call('todo_edit', { version, changes: [{ op: 'patch', id: 'D', goal: '已改要求' }] })
   const edit = (row: object) => call('todo_edit', { version, changes: [row] })
   const patch = { op: 'patch', id: 'X' }
   for (const row of [
-    { op: 'add', title: '新增' }, { op: 'remove', id: 'X' }, { ...patch, refs: [] },
+    { op: 'remove', id: 'X' }, { ...patch, refs: [] },
     { ...patch, parentId: 'P' }, { ...patch, dependsOn: ['C'] },
     { op: 'patch', id: 'C', title: '不应修改' },
   ]) await assert.rejects(edit(row), /Stale version/)
@@ -412,8 +472,8 @@ test('新增、删除和关系变更仍严格校验显式版本，祖先和前�
 
 test('覆盖结果冲突只返回所涉任务的已提交内容，忽略回滚前的中间状态', async () => {
   const call = createCaller()
-  const { version } = await call('todo_edit', { changes: [
-    { op: 'add', id: 'A', title: '交付' }, { op: 'add', id: 'B', title: '另一个任务' },
+  const { version } = await call('todo_create', { tasks: [
+    { id: 'A', title: '交付' }, { id: 'B', title: '另一个任务' },
   ] })
   const done = { id: 'A', status: 'completed', evidence: '已有结果' }
   const latest = await call('todo_status', done)
@@ -436,7 +496,7 @@ test('覆盖结果冲突只返回所涉任务的已提交内容，忽略回滚�
 
 test('写入回执与清单共享进度格式，仅重开并保留旧结果时提示版本', async () => {
   const call = createCaller()
-  const created = await call('todo_edit', { changes: [{ op: 'add', id: 'A', title: 'Check' }] })
+  const created = await call('todo_create', { tasks: [{ id: 'A', title: 'Check' }] })
   const pending = { id: 'A', status: 'pending' }
   const finish = { id: 'A', status: 'completed', evidence: 'Private result' }
   const done = await call('todo_status', finish)
@@ -466,7 +526,7 @@ test('写入回执与清单共享进度格式，仅重开并保留旧结果时�
 test('混合批次仅提醒重开后仍保留旧结果的任务，不泄露旧正文', async () => {
   const call = createCaller()
   const ids = ['T1', 'T2', 'T3']
-  await call('todo_edit', { changes: ids.map(id => ({ op: 'add', id, title: id })) })
+  await call('todo_create', { tasks: ids.map(id => ({ id, title: id })) })
   await call('todo_status', { changes: ids.map(id => ({ id, status: 'completed', evidence: '旧结果' })) })
   const saved = await call('todo_status', { changes: [
     ...ids.map(id => ({ id, status: 'pending' })),
@@ -480,8 +540,8 @@ test('混合批次仅提醒重开后仍保留旧结果的任务，不泄露旧�
 
 test('结果按需读取，完成可省略结果，替换已有结果需当前版本', async () => {
   const call = createCaller()
-  const created = await call('todo_edit', { changes: [
-    { op: 'add', id: 'A', title: 'Check' }, { op: 'add', id: 'B', title: 'Docs' },
+  const created = await call('todo_create', { tasks: [
+    { id: 'A', title: 'Check' }, { id: 'B', title: 'Docs' },
   ] })
   const { version } = await call('todo_status', { version: created.version, changes: [
     { status: 'completed', id: 'A', evidence: 'First result' }, { status: 'completed', id: 'B' },
@@ -509,7 +569,7 @@ test('结果按需读取，完成可省略结果，替换已有结果需当前�
 
 test('冲突时无权读取目标也提示顶层版本，不泄露当前任务', async () => {
   const call = createCaller(false, { allowRecovery: false })
-  const { version } = await call('todo_edit', { changes: [{ op: 'add', id: 'A', title: '保密标题' }] })
+  const { version } = await call('todo_create', { tasks: [{ id: 'A', title: '保密标题' }] })
   const changes = [{ op: 'patch', id: 'A', goal: 'New' }]
   for (const [input, hint] of [[{ changes }, missingVersion], [{ changes, version: 0 }, staleVersion]] as const) {
     await assert.rejects(call('todo_edit', input), (err: Error) => {
@@ -523,7 +583,7 @@ test('冲突时无权读取目标也提示顶层版本，不泄露当前任务',
 
 test('未知编号和缺少定位参数提示重新读清单及正确的详情调用', async () => {
   const call = createCaller()
-  await call('todo_edit', { changes: [{ op: 'add', id: 'T', title: 'Task' }] })
+  await call('todo_create', { tasks: [{ id: 'T', title: 'Task' }] })
   await assert.rejects(call('todo_get', { id: 'missing' }), /Unknown task: missing[\s\S]*todo_list\(\{\}\)/)
   await assert.rejects(call('todo_get', { section: 'constraints' }), /id|ref/)
   await assert.rejects(call('todo_edit', { changes: [{ op: 'patch', goal: 'New' }] }), /Missing task id.*todo_list/)

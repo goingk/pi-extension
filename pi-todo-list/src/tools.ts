@@ -24,14 +24,15 @@ const links = {
   refs: opt(T.Array(workRef)),
   dependsOn: opt(T.Array(str)),
 }
-// The public edit protocol only describes task definitions. Status and list
-// administration use separate entry points, even for callers outside the SDK.
+// Keep creation, edits and status changes independently grantable.
+const task = T.Object({
+  id: opt(str), title: str, goal: opt(str),
+  ...links, detail: opt(detail),
+}, strict)
+const createParams = T.Object({
+  tasks: T.Array(task, { minItems: 1, maxItems: 100 }),
+}, strict)
 const change = T.Union([
-  T.Object({
-    op: T.Enum(['add']),
-    id: opt(str), title: str, goal: opt(str),
-    ...links, detail: opt(detail),
-  }, strict),
   T.Object({
     op: T.Enum(['patch']), id: str, title: opt(str),
     goal: opt(T.String({ description: 'Omit to keep, "" clears.' })),
@@ -59,7 +60,7 @@ const statusParams = T.Object({
   version: opt(T.Integer({ description: 'Required to replace or clear prior evidence.' })),
 }, { ...strict, minProperties: 1 })
 const editParams = T.Object({
-  version: opt(T.Integer({ description: 'Required unless add-only.' })),
+  version: T.Integer(),
   changes: T.Array(change, { minItems: 1 }),
 }, strict)
 
@@ -108,18 +109,39 @@ function prepareStatus(args: unknown) {
   return args
 }
 
+const createUsage = 'Use todo_create({tasks:[{title:"..."}]}) without op, status or version.'
+const refUsage = 'Use dependsOn for prerequisite task IDs. Only external work: references go in refs.'
+
+function prepareCreate(args: unknown) {
+  if (!Value.Check(createParams, args)) {
+    const [issue] = Value.Errors(createParams, args)
+    if (issue?.keyword === 'maxItems') throw Error('Change limit 100')
+    const match = issue?.instancePath.match(/^\/tasks\/(\d+)/)
+    if (!match) throw Error('Invalid create arguments\n' + createUsage)
+    const hint = issue.instancePath.includes('/detail/goal') ? 'Put goal next to title, outside detail.'
+      : issue.instancePath.includes('/refs') ? refUsage
+      : [issue.instancePath, issue.message, createUsage].join(' ')
+    throw Error('Change ' + (Number(match[1]) + 1) + ': Invalid arguments: ' + hint)
+  }
+  return args
+}
+
 function prepareEdit(args: any) {
   checkVersion(args?.version)
   if (!Array.isArray(args?.changes))
     throw Error('Missing changes\n' + (args?.status !== undefined ? statusUsage : 'Supply a non-empty changes array. Use todo_list({}) for existing IDs.'))
   if (!Value.Check(editParams, args)) {
     const i = args.changes.findIndex((r: unknown) => !Value.Check(change, r))
+    if (i < 0 && args.version === undefined && args.changes.length)
+      recover(Error('Missing version'))
     if (i < 0) throw Error('Invalid batch. Supply version and a non-empty changes array')
     const row = args.changes[i]
     const schema = change.anyOf.find(s => Value.Check(s.properties.op, row?.op))
     const issue = schema && Value.Errors(schema, row)[0]
     let hint = issue ? (issue.instancePath + ' ' + issue.message).trim() : 'Unknown operation'
-    if (schema && 'id' in schema.properties && row?.op !== 'add' && !row?.id)
+    if (row?.op === 'add')
+      hint = createUsage
+    else if (schema && !row?.id)
       hint = 'Missing task id. Use todo_list({}) for IDs and titles.'
     else if (row?.status !== undefined || ['status', 'start', 'pending', 'complete', 'block', 'unblock', 'reopen', 'cancel'].includes(row?.op))
       hint = statusUsage
@@ -130,7 +152,7 @@ function prepareEdit(args: any) {
     else if (row?.detail && Object.hasOwn(row.detail, 'goal'))
       hint = 'Put goal next to title, outside detail.'
     else if (Array.isArray(row?.refs) && row.refs.some((r: unknown) => typeof r === 'string' && !r.startsWith('work:')))
-      hint = 'Use dependsOn for prerequisite task IDs. Only external work: references go in refs.'
+      hint = refUsage
     else if (issue?.keyword === 'boolean')
       hint = 'Unexpected field ' + issue.instancePath
     throw Error('Change ' + (i + 1) + ': Invalid arguments: ' + hint)
@@ -178,13 +200,15 @@ const descriptions = {
   todo_list: 'Find task IDs or check progress. Known IDs need no list lookup. todo_get also returns version.',
   todo_get: 'Get task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to check the link. Local section "all" includes details, item IDs and evidence. After writes use applied and version. Reread only on request or for missing data.',
   todo_status: 'Set {id,status} directly or atomic changes in order. reason only for blocked. For completed omit evidence unless given an explicit result to record. Reopen with pending before edits. Finish children first.',
-  todo_edit: 'Add, patch or remove tasks and details in order (atomic). Keep id separate from title. dependsOn uses local IDs. refs replaces direct sources.',
+  todo_create: 'Create or append pending tasks in order (atomic). Keep id separate from title. Put parents and prerequisites first. dependsOn uses local IDs.',
+  todo_edit: 'Patch or remove existing tasks and edit details in order (atomic). dependsOn uses local IDs. refs replaces direct sources.',
 }
 const info = {
   todo_list: '查看当前待办清单和进度',
   todo_get: '读取单项待办详情或关联来源',
   todo_status: '更新待办状态、阻塞原因和完成结果',
-  todo_edit: '创建、编辑或移除待办及详情',
+  todo_create: '创建或追加待办',
+  todo_edit: '编辑或移除待办及详情',
 }
 
 function registerInfo(pi: ExtensionAPI) {
@@ -292,7 +316,7 @@ function recover(error: unknown, current?: string): never {
   else if (/Item not found|detail item/i.test(message))
     tip = 'Use todo_get({id:"...", section:"all"}) to check the itemId and section.'
   else if (/No (active )?list/i.test(message))
-    tip = 'Create tasks with todo_edit and op "add".'
+    tip = createUsage
   else if (/Unknown task|Missing task id|Invalid task id|Unknown parent|Unknown dependency|Task id exists/.test(message))
     tip = 'Use todo_list({}) for current task IDs and titles.'
   else if (/Reopen before editing|Cancel before removing/.test(message)) {
@@ -364,7 +388,7 @@ async function conflictTarget(ctx: ExtensionToolContext, changes: TaskChange[], 
 }
 
 async function write(
-  pi: ExtensionAPI, ctx: ExtensionToolContext, kind: 'edit' | 'status',
+  pi: ExtensionAPI, ctx: ExtensionToolContext, kind: 'create' | 'edit' | 'status',
   source: Parameters<typeof batch>[0], canGet: () => boolean,
 ) {
   const { input, groups } = batch(source)
@@ -395,7 +419,7 @@ async function write(
       ...receiptPreview('text', entry.op === 'add_detail' || entry.op === 'replace_detail' ? entry.text : undefined),
     }
     return {
-      op: kind === 'edit' ? op : undefined, ...row,
+      op: kind === 'status' ? undefined : op, ...row,
       ...receiptPreview('evidence', entry.op === 'complete' ? entry.evidence : undefined),
     }
   })
@@ -473,6 +497,21 @@ export function registerTools(pi: ExtensionAPI): void {
       return write(pi, ctx, 'status', { version, changes: rows }, canGet)
     },
     renderCall: (args) => new Text('更新待办状态 ' + safeText(args?.id), 0, 0),
+    renderResult: renderWrite,
+  })
+  pi.registerTool({
+    name: 'todo_create',
+    label: '创建待办',
+    exposure: 'direct',
+    executionMode: 'sequential',
+    description: descriptions.todo_create,
+    parameters: createParams,
+    prepareArguments: prepareCreate,
+    async execute(_callId, args, _signal, _onUpdate, ctx) {
+      const changes = prepareCreate(args).tasks.map(row => ({ ...row, op: 'add' }))
+      return write(pi, ctx, 'create', { changes }, canGet)
+    },
+    renderCall: () => new Text('创建待办', 0, 0),
     renderResult: renderWrite,
   })
   pi.registerTool({

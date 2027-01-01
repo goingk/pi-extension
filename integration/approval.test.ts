@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { join } from 'node:path'
 import { readdirSync } from 'node:fs'
-import { storeDir } from '../pi-todo-list/src/common/storage.ts'
+import { makeDetail, storeDir } from '../pi-todo-list/src/common/storage.ts'
+import { publishGroup, registerSource, workRef } from '../pi-todo-list/src/work-refs.ts'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import { home, harness, sample } from './harness.ts'
@@ -56,6 +57,14 @@ const write = async (a, name, changes, version?) => {
   assert.deepEqual(model.applied.map(row => row[field]), changes.map(row => row[field]))
   return model
 }
+const create = async (a, tasks) => {
+  const result = await a.tool('todo_create', { tasks })
+  const model = JSON.parse(result.content[0].text)
+  assert.equal(model.ok, true)
+  assert.equal(model.version, result.details.version)
+  assert.equal(model.applied.length, tasks.length)
+  return model
+}
 const edit = (a, changes, version?) => write(a, 'todo_edit', changes, version)
 const status = (a, changes, version?) => write(a, 'todo_status', changes, version)
 const removed = (ref) => ({ message: 'Work reference removed or outside this branch ' + ref })
@@ -86,10 +95,12 @@ test('pi-fold classifies actual questionnaire outcomes', async () => {
 
 test('approval, launch and revision leave the active manual list alone', async () => {
   const a = await harness([planMode, todo, questionnaire])
-  await edit(a, [{ op: 'add', id: 'M', title: '原有记录', detail: { constraints: ['独立详情'] } }])
+  await create(a, [{ id: 'M', title: '原有记录', detail: { constraints: ['独立详情'] } }])
   const before = await read(a)
+  const published = []
+  a.events.on('work:changed', event => published.push(event))
   await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
+  await a.tool('plan_write', sample)
   await a.command('plan', 'approve')
   assert.equal(a.plan().status, 'saved')
   assert.ok(!a.tools.has('todo_delegate'))
@@ -97,13 +108,17 @@ test('approval, launch and revision leave the active manual list alone', async (
   assert.equal(a.plan().status, 'running')
   assert.deepEqual(await read(a), before)
   await a.command('plan', 'revise')
-  await a.tool('plan_submit', {
-    status: 'ready',
-    baseDraft: a.plan().draftId,
-    decisions: [{ id: 'D1', text: '并发5' }],
+  await a.tool('plan_edit', {
+    status: 'ready', baseDraft: a.plan().draftId, oldText: '并发10', newText: '并发5',
   })
   await a.command('plan', 'approve')
+  assert.equal(a.plan().body, sample.body.replace('并发10', '并发5'))
   await a.command('plan', 'exit')
+  assert.deepEqual(published, [])
+  for (const e of a.sm.getBranch().filter(e => e.customType === 'pw:plan:v2')) {
+    assert.equal(e.data['work:index:v1'], undefined)
+    assert.equal(e.data.value.tasks, undefined)
+  }
   assert.deepEqual(await read(a), before)
   assert.deepEqual(a.errors(), [])
 })
@@ -113,7 +128,7 @@ test('a real fork keeps local details but isolates list progress, tree follows t
   sm.appendMessage({ role: 'user', content: 'begin', timestamp: Date.now() })
   sm.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'ready' }], timestamp: Date.now() })
   const a = await harness([todo], sm)
-  await edit(a, [{ op: 'add', id: 'T1', title: 'A', detail: { constraints: ['独有标记1'] } }])
+  await create(a, [{ id: 'T1', title: 'A', detail: { constraints: ['独有标记1'] } }])
   const branch = sm.getLeafId()
   await status(a, [{ status: 'in_progress', id: 'T1' }])
   const started = sm.getLeafId(),
@@ -132,20 +147,35 @@ test('a real fork keeps local details but isolates list progress, tree follows t
   assert.equal((await read(await harness([todo]))).listId, null)
 })
 
-test('a shared plan source is readable by ref only while linked on the active branch', async () => {
-  const a = await harness([planMode, todo])
-  await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
-  await a.command('plan', 'approve')
-  const [one, two] = JSON.parse((await a.tool('plan_read')).content[0].text).tasks.map(t => t.ref)
-  await a.command('plan', 'implement')
-  await edit(a, [{ op: 'add', id: 'A', title: '准备材料' }])
+// Independent publisher exercises Todo's public work index without a Plan dependency.
+async function withSources() {
+  let api
+  const a = await harness([pi => {
+    api = pi
+    registerSource(pi, 'fixture')
+  }, todo])
+  const group = 'fixture:source'
+  const publish = (suggestion = '独有标记2', acceptance = '独有标记3', removeSecond = false) => {
+    const items = [
+      { id: 'T1', title: '令牌', constraints: ['兼容现存 API'], detail: makeDetail(a.ctx, { constraints: ['独有标记1'] }) },
+      { id: 'T2', title: '兄弟', detail: makeDetail(a.ctx, { suggestions: [suggestion], acceptance: ['本地验证'] }) },
+      { id: 'T3', title: '登录接口', detail: makeDetail(a.ctx, { acceptance: [acceptance] }) },
+    ]
+    publishGroup(api, a.ctx, group, items.filter(t => !(removeSecond && t.id === 'T2')).map(t => ({ ...t, revision: 1 })))
+  }
+  publish()
+  return { a, publish, refs: ['T1', 'T2', 'T3'].map(id => workRef(group, id)) }
+}
+
+test('a shared source is readable by ref only while linked on the active branch', async () => {
+  const { a, refs: [one, two] } = await withSources()
+  await create(a, [{ id: 'A', title: '准备材料' }])
   const unlinkedLeaf = a.sm.getLeafId()
   const query = { ref: one, section: 'constraints' }
   await assert.rejects(read(a, query), /[Uu]nlinked/)
-  await edit(a, [
-    { op: 'add', id: 'B', title: '第一次检查', refs: [one] },
-    { op: 'add', id: 'C', title: '第二次检查', refs: [one] },
+  await create(a, [
+    { id: 'B', title: '第一次检查', refs: [one] },
+    { id: 'C', title: '第二次检查', refs: [one] },
   ])
   const linkedLeaf = a.sm.getLeafId()
   const source = await read(a, query)
@@ -163,19 +193,12 @@ test('a shared plan source is readable by ref only while linked on the active br
   assert.equal((await read(a, query)).workText, source.workText)
 })
 
-test('one independent goal links T2 and T3, follows only approvals and preserves evidence and downstream state', async () => {
-  const a = await harness([planMode, todo])
-  await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
-  await a.command('plan', 'approve')
-  const index = JSON.parse((await a.tool('plan_read')).content[0].text)
-  const [, two, three] = index.tasks.map((t) => t.ref)
-  assert.ok(two && three)
-  await a.command('plan', 'implement')
+test('one independent goal follows two sources and preserves evidence and downstream state', async () => {
+  const { a, publish, refs: [, two, three] } = await withSources()
   assert.equal((await read(a)).listId, null)
-  await edit(a, [
-    { op: 'add', id: 'W1', title: '联调', refs: [two, three], detail: { constraints: ['仅本次联调'] } },
-    { op: 'add', id: 'W2', title: '整理结果', dependsOn: ['W1'] },
+  await create(a, [
+    { id: 'W1', title: '联调', refs: [two, three], detail: { constraints: ['仅本次联调'] } },
+    { id: 'W2', title: '整理结果', dependsOn: ['W1'] },
   ])
   const before = await read(a)
   assert.deepEqual(
@@ -208,22 +231,10 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   const evidence = done.items[0].evidence
   assert.equal(evidence.versions, undefined)
   assert.equal((await read(a, { id: 'W1', section: 'all' })).item.evidence.text, '首次联调通过')
-  await a.command('plan', 'revise')
-  await a.tool('plan_submit', {
-    status: 'ready',
-    baseDraft: a.plan().draftId,
-    tasks: [
-      { id: 'T2', detailPatch: [{ section: 'suggestions', op: 'add', text: '新建议' }] },
-      { id: 'T4', title: '新增', details: { acceptance: ['单项测试'] } },
-    ],
-  })
   const offline = await harness([todo], a.sm)
   assert.doesNotMatch((await read(offline, query)).workText, /新建议/)
   assert.equal((await read(offline)).items[0].refs[0].offline, true)
-  await a.command('plan', 'approve')
-  assert.equal(a.plan().status, 'saved')
-  await a.command('plan', 'implement')
-  assert.equal(a.plan().status, 'running')
+  publish('新建议')
   const after = await read(a)
   assert.deepEqual(
     after.items.map((t) => [t.id, t.status]),
@@ -247,14 +258,7 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   const verified = (await read(a, { id: 'W1', section: 'all' })).item.evidence
   assert.equal(verified.text, '已核对新建议')
   assert.equal(verified.supplements, undefined)
-  await a.command('plan', 'revise')
-  await a.tool('plan_submit', {
-    status: 'ready',
-    baseDraft: a.plan().draftId,
-    tasks: [{ id: 'T2', remove: true }],
-  })
-  await a.command('plan', 'approve')
-  await a.command('plan', 'implement')
+  publish('新建议', '独有标记3', true)
   await assert.rejects(read(a, query), (e) => {
     assert.equal(e.message.split('\n')[0], removed(two).message)
     assert.match(e.message, /todo_get/)
@@ -264,14 +268,31 @@ test('one independent goal links T2 and T3, follows only approvals and preserves
   assert.deepEqual(a.errors(), [])
 })
 
-test('approval and publication fail or succeed together for offline readers', async () => {
+test('a broken status widget cannot interrupt a write or launch, failed dispatch allows a retry', async () => {
+  const a = await harness([planMode])
+  a.ctx.ui.setStatus = () => { throw Error('No status widget') }
+  await a.command('plan', 'start')
+  await a.tool('plan_write', sample)
+  assert.equal(a.plan().status, 'ready')
+  await a.command('plan', 'approve')
+  assert.equal(a.plan().status, 'saved')
+  assert.deepEqual(a.errors(), [])
+  const send = a.runtime.sendMessage
+  a.runtime.sendMessage = () => { throw Error('Dispatch failed') }
+  await a.command('plan', 'implement')
+  assert.equal(a.plan().status, 'saved')
+  assert.match(a.errors().at(-1).text, /未能发送启动请求/)
+  await assert.rejects(a.tool('write'), /Tool denied/)
+  a.runtime.sendMessage = send
+  await a.command('plan', 'implement')
+  assert.equal(a.plan().status, 'running')
+  assert.equal(a.sm.getBranch().filter(e => e.customType === 'pw:plan:action:v2').length, 1)
+})
+
+test('a failed approval append leaves the document ready and unpublished', async () => {
   const a = await harness([planMode])
   await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
-  await a.command('plan', 'approve')
-  const { ref } = JSON.parse((await a.tool('plan_read')).content[0].text).tasks[0]
-  await a.command('plan', 'revise')
-  await a.tool('plan_submit', { baseDraft: a.plan().draftId, status: 'ready', goal: 'Revised goal' })
+  await a.tool('plan_write', sample)
   const leaf = a.sm.getLeafId()
   const append = a.sm.appendCustomEntry
   const attempts = []
@@ -286,41 +307,25 @@ test('approval and publication fail or succeed together for offline readers', as
   }
   assert.equal(attempts.length, 1)
   assert.equal(attempts[0].value.status, 'saved')
-  assert.equal(attempts[0]['work:index:v1'][0].items[0].globalGoal, 'Revised goal')
+  assert.equal(attempts[0]['work:index:v1'], undefined)
   assert.equal(a.sm.getLeafId(), leaf)
   assert.equal(a.plan().status, 'ready')
-  const offline = await harness([todo], a.sm)
-  assert.equal(resolveWork(offline.ctx, ref).globalGoal, sample.goal)
+  assert.equal(a.plan().body, sample.body)
   await a.command('plan', 'approve')
   assert.equal(a.plan().status, 'saved')
-  assert.equal(resolveWork(offline.ctx, ref).globalGoal, 'Revised goal')
+  assert.equal(a.plan().body, sample.body)
 })
 
-test('approved source changes warn without blocking completion, invalid operations still roll back the whole batch', async () => {
-  const a = await harness([planMode, todo])
-  await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
-  await a.command('plan', 'approve')
-  const index = JSON.parse((await a.tool('plan_read')).content[0].text)
-  const [one, two, three] = index.tasks.map((t) => t.ref)
-  await a.command('plan', 'implement')
-  const { version } = await edit(a, [
-    { op: 'add', id: 'A', title: '准备', detail: { acceptance: ['原始条件'] } },
-    { op: 'add', id: 'B', title: '桌面端联调', refs: [one, two, three], dependsOn: ['A'] },
-    { op: 'add', id: 'C', title: '下游', dependsOn: ['B'] },
+test('source changes warn without blocking completion, invalid operations still roll back the whole batch', async () => {
+  const { a, publish, refs: [one, two, three] } = await withSources()
+  const { version } = await create(a, [
+    { id: 'A', title: '准备', detail: { acceptance: ['原始条件'] } },
+    { id: 'B', title: '桌面端联调', refs: [one, two, three], dependsOn: ['A'] },
+    { id: 'C', title: '下游', dependsOn: ['B'] },
   ])
   const detail = (id) => read(a, { id, section: 'all' })
   const original = await detail('A')
-  await a.command('plan', 'revise')
-  await a.tool('plan_submit', {
-    status: 'ready', baseDraft: a.plan().draftId,
-    tasks: [
-      { id: 'T2', detailPatch: [{ section: 'suggestions', op: 'add', text: '优先复用' }] },
-      { id: 'T3', goal: '支持移动端', detailPatch: [{ section: 'acceptance', op: 'add', text: '移动端补充验收' }] },
-    ],
-  })
-  await a.command('plan', 'approve')
-  await a.command('plan', 'implement')
+  publish('优先复用', '移动端补充验收')
   const before = await read(a)
   assert.equal(before.version, version)
   const [unchanged, second, third] = (await detail('B')).item.refs
@@ -365,39 +370,16 @@ test('approved source changes warn without blocking completion, invalid operatio
   assert.deepEqual(a.errors(), [])
 })
 
-test('a short approved plan needs no task list and retains its body when a bare work item is added', async () => {
-  const a = await harness([planMode, todo])
-  await a.command('plan', 'start')
-  const input = { status: 'ready', title: '兼容修复', goal: '恢复启动', body: '仅针对 Windows 修改入口。' }
-  await a.tool('plan_submit', input)
-  await a.command('plan', 'approve')
-  await a.command('plan', 'implement')
-  const first = (await a.fire('before_agent_start'))[0].message
-  assert.equal(JSON.parse(first.content.split('\n')[1]).body, input.body)
-  a.append(first)
-  await a.command('plan', 'revise')
-  await a.tool('plan_submit', {
-    baseDraft: a.plan().draftId, status: 'ready', tasks: [{ id: 'A', title: '检查入口', goal: '能正常启动' }],
-  })
-  await a.command('plan', 'approve')
-  await a.command('plan', 'implement')
-  const second = JSON.parse((await a.fire('before_agent_start'))[0].message.content.split('\n')[1])
-  assert.equal(second.body, input.body)
-  assert.equal(second.tasks[0].goal, '能正常启动')
-  assert.equal((await read(a)).listId, null)
-  assert.deepEqual(a.errors(), [])
-})
-
-test('reusing display IDs cannot redirect standing refs across deletion, tree or a plan revision', async () => {
-  const a = await harness([planMode, todo])
-  await edit(a, [{ op: 'add', title: 'common' }])
+test('reusing display IDs cannot redirect standing refs across deletion or tree changes', async () => {
+  const a = await harness([todo])
+  await create(a, [{ title: 'common' }])
   const branch = a.sm.getLeafId()
-  await edit(a, [{ op: 'add', title: 'first branch' }])
+  await create(a, [{ title: 'first branch' }])
   const [common, first] = (await read(a)).items
   const firstLeaf = a.sm.getLeafId()
   a.sm.branch(branch)
   await a.fire('session_tree', { oldLeafId: firstLeaf, newLeafId: branch })
-  await edit(a, [{ op: 'add', title: 'second branch' }])
+  await create(a, [{ title: 'second branch' }])
   const second = (await read(a)).items
   assert.equal(common.ref, second[0].ref)
   assert.equal(first.id, second[1].id)
@@ -405,39 +387,31 @@ test('reusing display IDs cannot redirect standing refs across deletion, tree or
   assert.throws(() => resolveWork(a.ctx, first.ref), removed(first.ref))
   const changes = []
   a.events.on('work:changed', (e) => changes.push(...e.refs))
-  await edit(
-    a,
-    [
-      { op: 'remove', id: second[1].id },
-      { op: 'add', id: second[1].id, title: 'replacement' },
-    ],
-    (await read(a)).version,
-  )
+  await edit(a, [{ op: 'remove', id: second[1].id }], (await read(a)).version)
+  await create(a, [{ id: second[1].id, title: 'replacement' }])
   const replacement = (await read(a)).items[1]
   assert.notEqual(second[1].ref, replacement.ref)
   assert.ok(changes.includes(second[1].ref) && changes.includes(replacement.ref))
   assert.throws(() => resolveWork(a.ctx, second[1].ref), removed(second[1].ref))
+})
+
+test('legacy structured Plan state and mode notes do not activate the document workflow', async () => {
+  const sm = SessionManager.inMemory(home)
+  const owner = sm.getSessionId()
+  sm.appendCustomEntry('pw:plan:v1', { pw: 1, owner, value: {
+    owner, status: 'ready', title: '旧版', body: '旧版正文', tasks: [{ id: 'T1', title: '旧版任务' }],
+  } })
+  sm.appendCustomMessageEntry('pw:mode:v1', 'Planning only.', false, {})
+  const a = await harness([planMode, todo], sm)
+  assert.equal(a.plan(), undefined)
+  assert.deepEqual(await a.fire('tool_call', { toolName: 'write' }), [])
+  await assert.rejects(a.tool('plan_read'), /unavailable/)
   await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
+  assert.equal((await a.fire('before_agent_start'))[0].message.customType, 'pw:mode:v2')
+  await a.tool('plan_write', sample)
+  assert.equal(a.plan().body, sample.body)
+  assert.doesNotMatch(JSON.stringify(a.plan()), /旧版/)
   await a.command('plan', 'approve')
-  const refs = async () => JSON.parse((await a.tool('plan_read')).content[0].text).tasks.map((t) => t.ref)
-  const original = await refs()
-  await a.command('plan', 'revise')
-  await a.tool('plan_submit', {
-    baseDraft: a.plan().draftId,
-    status: 'draft',
-    tasks: [{ id: 'T3', remove: true }],
-  })
-  await a.tool('plan_submit', {
-    baseDraft: a.plan().draftId,
-    status: 'ready',
-    tasks: [{ id: 'T3', title: '其他任务', details: { acceptance: ['验收'] } }],
-  })
-  assert.equal(resolveWork(a.ctx, original[2]).title, sample.tasks[2].title)
-  await a.command('plan', 'approve')
-  const current = await refs()
-  assert.equal(current[0], original[0])
-  assert.notEqual(current[2], original[2])
-  assert.throws(() => resolveWork(a.ctx, original[2]), removed(original[2]))
-  assert.equal(resolveWork(a.ctx, current[2]).title, '其他任务')
+  await a.command('plan', 'implement')
+  assert.equal((await read(a)).listId, null)
 })

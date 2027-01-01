@@ -35,24 +35,7 @@ function planFixture(overrides: Partial<ReviewData> = {}): ReviewData {
   return {
     title: '中文审阅计划',
     revision: 3,
-    goal: '交付清晰可折叠的审阅体验',
     body: '## 方案\n- 使用原生 TUI\n- 支持长行滚动',
-    decisions: [
-      { id: 'D1', text: '采用可折叠树与详情页' },
-      { id: 'D2', text: '批准操作必须显式选择' },
-    ],
-    tasks: [
-      {
-        id: 'T1',
-        title: '实现审阅组件',
-        goal: '支持键盘与鼠标',
-        dependsOn: [],
-        detail: { revision: 2, counts: { constraints: 2, suggestions: 1, acceptance: 3 } },
-      },
-      { id: 'T2', title: '补充测试', goal: '覆盖安全文本与滚动', dependsOn: ['T1'] },
-    ],
-    acceptance: ['可展开与折叠', '危险操作不会默认执行'],
-    changes: ['新增中文审阅界面'],
     approved: false,
     ...overrides,
   }
@@ -70,7 +53,6 @@ function withTimeout<T>(promise: Promise<T>, ms = 1000): Promise<T> {
 
 interface TuiHarnessOptions {
   readOnly?: boolean
-  detail?: (id: string) => string
   columns?: number
   rows?: number
 }
@@ -90,8 +72,6 @@ function createTuiHarness(plan: ReviewData, options: TuiHarnessOptions = {}) {
   let doneCalls = 0
   let settled = false
   let resolvedValue: ReviewAction | undefined
-  const detailCalls: string[] = []
-  const detail = options.detail ?? ((id: string) => `详细内容 ${id}`)
   const ctx: any = {
     mode: 'tui',
     hasUI: true,
@@ -120,15 +100,7 @@ function createTuiHarness(plan: ReviewData, options: TuiHarnessOptions = {}) {
       },
     },
   }
-  const resultPromise = review(
-    ctx,
-    plan,
-    (id: string) => {
-      detailCalls.push(id)
-      return detail(id)
-    },
-    options.readOnly ?? false,
-  )
+  const resultPromise = review(ctx, plan, options.readOnly)
   resultPromise.then(
     (value) => {
       settled = true
@@ -141,7 +113,6 @@ function createTuiHarness(plan: ReviewData, options: TuiHarnessOptions = {}) {
   return {
     tui,
     ctx,
-    detailCalls,
     get component() {
       return component
     },
@@ -172,247 +143,6 @@ function render(harness: ReturnType<typeof createTuiHarness>, width = 80): strin
 function plain(value: string[] | string): string {
   return stripTerminalSequences(Array.isArray(value) ? value.join('\n') : value)
 }
-
-test('TUI review defaults to safe content, lists all actions, and never approves on open', async () => {
-  const harness = createTuiHarness(planFixture())
-  const lines = render(harness)
-  const text = plain(lines)
-
-  assert.equal(harness.options.overlay, true)
-  assert.equal(harness.options.overlayOptions.anchor, 'center')
-  assert.ok(lines.every((line) => visibleWidth(line) <= 80))
-  assert.match(text, /计划审阅/)
-  assert.match(text, /中文审阅计划/)
-  for (const label of [
-    '批准并仅保存',
-    '批准并在当前会话执行',
-    '批准并新会话执行',
-    '继续修改',
-    '导出计划',
-    '返回',
-  ]) {
-    assert.ok(text.includes(label), `missing action ${label}`)
-  }
-
-  press(harness, 'enter')
-  await Promise.resolve()
-  assert.equal(harness.settled, false, 'opening or pressing Enter on the first section must not approve')
-  assert.equal(harness.doneCalls, 0)
-  assert.match(plain(render(harness)), /计划审阅 \/ 目标/)
-
-  press(harness, 'escape')
-  await Promise.resolve()
-  assert.equal(harness.settled, false, 'Escape in a detail returns to the list')
-  assert.match(plain(render(harness)), /状态 待审阅/)
-
-  press(harness, 'escape')
-  assert.equal(await withTimeout(harness.resultPromise), 'back')
-  assert.equal(harness.doneCalls, 1)
-  assert.deepEqual(harness.detailCalls, [], 'detail loader must stay lazy')
-})
-
-test('TUI review returns every action only after explicit selection and Enter', async () => {
-  const cases: Array<{ action: ReviewAction; upsFromBack: number }> = [
-    { action: 'back', upsFromBack: 0 },
-    { action: 'export', upsFromBack: 1 },
-    { action: 'revise', upsFromBack: 2 },
-    { action: 'fresh', upsFromBack: 3 },
-    { action: 'execute', upsFromBack: 4 },
-    { action: 'save', upsFromBack: 5 },
-  ]
-  for (const item of cases) {
-    const harness = createTuiHarness(planFixture())
-    press(harness, 'end')
-    const header = plain(render(harness).slice(0, 2))
-    assert.match(header, /第 16\/16 项/)
-    assert.ok(plain(render(harness)).includes('返回'))
-    if (item.upsFromBack > 0) press(harness, 'up', item.upsFromBack)
-    press(harness, 'enter')
-    assert.equal(await withTimeout(harness.resultPromise), item.action)
-    assert.equal(harness.doneCalls, 1)
-    assert.deepEqual(harness.detailCalls, [])
-  }
-})
-
-test('TUI review Tab focuses safe Back instead of executing a dangerous default', async () => {
-  const harness = createTuiHarness(planFixture())
-  press(harness, 'tab')
-  assert.match(plain(render(harness).slice(0, 2)), /第 16\/16 项/)
-  assert.ok(plain(render(harness)).includes('返回'))
-  press(harness, 'enter')
-  assert.equal(await withTimeout(harness.resultPromise), 'back')
-})
-
-test('TUI readOnly only exposes viewing, export, and back', async () => {
-  const harness = createTuiHarness(planFixture(), { readOnly: true })
-  const text = render(harness).join('\n')
-  assert.match(text, /只读/)
-  for (const forbidden of ['批准并仅保存', '批准并在当前会话执行', '批准并新会话执行', '继续修改']) {
-    assert.equal(text.includes(forbidden), false, `readOnly must hide ${forbidden}`)
-  }
-  assert.ok(text.includes('导出计划'))
-  assert.ok(text.includes('返回'))
-
-  press(harness, 'end')
-  press(harness, 'enter')
-  assert.equal(await withTimeout(harness.resultPromise), 'back')
-
-  const exportHarness = createTuiHarness(planFixture(), { readOnly: true })
-  press(exportHarness, 'end')
-  press(exportHarness, 'up')
-  press(exportHarness, 'enter')
-  assert.equal(await withTimeout(exportHarness.resultPromise), 'export')
-
-  const unsafeCtx: any = {
-    mode: 'tui',
-    hasUI: true,
-    ui: { custom: async () => 'execute' },
-  }
-  assert.equal(await review(unsafeCtx, planFixture(), () => '', true), 'back')
-})
-
-test('TUI task details load lazily, cache, and scroll horizontally with wide characters', async () => {
-  const longLine = '前缀ABC🙂中文测试'.repeat(28) + '-END_MARKER'
-  const plan = planFixture({ decisions: [] })
-  const harness = createTuiHarness(plan, {
-    detail: (id) => `## 详细说明\n${longLine}\n${'内容行\n'.repeat(8)}末行`,
-  })
-  assert.deepEqual(harness.detailCalls, [])
-
-  // goal, body, tasks, task T1
-  press(harness, 'down', 3)
-  press(harness, 'enter')
-  assert.deepEqual(harness.detailCalls, ['T1'])
-  let lines = render(harness)
-  let text = plain(lines)
-  assert.ok(lines.every((line) => visibleWidth(line) <= 80))
-  assert.match(text, /计划审阅 \/ 任务详情/)
-  assert.match(text, /前缀ABC/)
-  assert.equal(text.includes('末行'), false, 'overflowing detail line starts below the viewport')
-
-  press(harness, 'end')
-  lines = render(harness)
-  text = plain(lines)
-  assert.ok(text.includes('末行'))
-  assert.match(text, /列 1-/)
-
-  press(harness, 'right')
-  const afterRight = plain(render(harness))
-  assert.notEqual(afterRight.match(/列 (\d+)-/)?.[1], '1', 'Right should move the horizontal viewport')
-  harness.component.handleInput('$')
-  const atEnd = plain(render(harness))
-  assert.ok(atEnd.includes('-END_MARKER'), 'horizontal end reveals the long line suffix')
-  harness.component.handleInput('0')
-  assert.match(plain(render(harness)), /列 1-/)
-
-  press(harness, 'escape')
-  assert.match(plain(render(harness)), /状态 待审阅/)
-  press(harness, 'enter')
-  assert.deepEqual(harness.detailCalls, ['T1'], 'reopening uses the per-review detail cache')
-})
-
-test('TUI review sanitizes terminal controls in plan, user text, and loaded details', async () => {
-  const malicious = planFixture({
-    title: '安全标题\x1b[31m红字\x1b[0m\x1b]0;TITLE_PWN\x07\u202eRTL',
-    goal: '安全目标\x1b[2J\u2066',
-    body: '安全正文\x1b]8;;https://evil.test\x07链接\x1b]8;;\x07',
-    decisions: [{ id: 'D1', text: '安全决策\x07' }],
-    tasks: [
-      {
-        id: 'T1',
-        title: '任务标题\x1b[31m',
-        goal: '任务目标\x07',
-        dependsOn: ['X\x1b[0m'],
-        detail: { revision: 1, counts: { constraints: 1, suggestions: 0, acceptance: 1 } },
-      },
-    ],
-    acceptance: ['验收标准\x1b[31m'],
-    changes: ['变更内容\x07'],
-  })
-  const harness = createTuiHarness(malicious, {
-    detail: () => '详细说明\x1b[31mRED_DETAIL\x1b[0m\n\x1b]0;DETAIL_PWN\x07安全结尾\u202e',
-  })
-  const mainRaw = render(harness).join('\n')
-  const main = plain(mainRaw)
-  assert.ok(main.includes('安全标题') && main.includes('安全目标') && main.includes('安全决策'))
-  for (const raw of [
-    '\x1b[31m',
-    '\x1b[2J',
-    '\x07',
-    'TITLE_PWN',
-    ']8;;',
-    'https://evil.test',
-    '\u202e',
-    '\u2066',
-  ]) {
-    assert.equal(mainRaw.includes(raw), false, `leaked control payload: ${JSON.stringify(raw)}`)
-  }
-
-  // Open body detail, then task T1 (goal, body, decisions, D1, tasks, T1).
-  press(harness, 'down', 1)
-  press(harness, 'enter')
-  const bodyRaw = render(harness).join('\n')
-  const bodyText = plain(bodyRaw)
-  assert.ok(bodyText.includes('安全正文') && bodyText.includes('链接'))
-  for (const raw of ['\x1b[31m', '\x1b[2J', '\x07', ']8;;', 'https://evil.test', '\u202e', '\u2066']) {
-    assert.equal(bodyRaw.includes(raw), false, `leaked body control payload: ${JSON.stringify(raw)}`)
-  }
-  press(harness, 'escape')
-  press(harness, 'down', 4)
-  press(harness, 'enter')
-  const detailRaw = render(harness).join('\n')
-  const detail = plain(detailRaw)
-  assert.ok(detail.includes('RED_DETAIL') && detail.includes('安全结尾'))
-  for (const raw of ['\x1b[31m', '\x07', 'DETAIL_PWN', '\u202e']) {
-    assert.equal(detailRaw.includes(raw), false, `leaked detail control payload: ${JSON.stringify(raw)}`)
-  }
-
-  const failing = createTuiHarness(planFixture({ decisions: [] }), {
-    detail: () => {
-      throw new Error('读取失败\x1b[31m\x07\u202e')
-    },
-  })
-  press(failing, 'down', 4)
-  press(failing, 'enter')
-  const failureRaw = render(failing).join('\n')
-  const failureText = plain(failureRaw)
-  assert.match(failureText, /读取失败/)
-  assert.equal(failureRaw.includes('\x07'), false)
-  assert.equal(failureRaw.includes('\u202e'), false)
-})
-
-test('review without UI returns back without reading details or calling dialogs', async () => {
-  let touched = false
-  const ctx: any = {
-    mode: 'print',
-    hasUI: false,
-    ui: {
-      select() {
-        touched = true
-        return 'x'
-      },
-      confirm() {
-        touched = true
-        return true
-      },
-      custom() {
-        touched = true
-        throw new Error('should not be called')
-      },
-      notify() {
-        touched = true
-      },
-    },
-  }
-  assert.equal(
-    await review(ctx, planFixture(), () => {
-      touched = true
-      return 'detail'
-    }),
-    'back',
-  )
-  assert.equal(touched, false)
-})
 
 interface RpcCall {
   method: string
@@ -465,7 +195,7 @@ function createGuardedRpcCtx(handler: (call: RpcCall) => unknown, limit = 30) {
 test('RPC review paginates built-in dialogs and requires confirm for dangerous execution', async () => {
   const malicious = planFixture({
     title: 'RPC标题\x1b[31m红\x1b[0m\x1b]0;RPC_PWN\x07',
-    body: '正文\x07' + '长内容'.repeat(120),
+    body: '正文\x07' + '长内容'.repeat(600),
   })
   let pageSelections = 0
   let confirmCalls = 0
@@ -486,7 +216,7 @@ test('RPC review paginates built-in dialogs and requires confirm for dangerous e
     }
     throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
   })
-  const result = await withTimeout(review(harness.ctx, malicious, () => 'detail', false))
+  const result = await withTimeout(review(harness.ctx, malicious))
   assert.equal(result, 'execute')
   assert.equal(confirmCalls, 1)
   assert.equal(
@@ -500,12 +230,12 @@ test('RPC review paginates built-in dialogs and requires confirm for dangerous e
   assert.ok(selects[0].options?.includes('下一页'))
   assert.ok(selects[0].options?.includes('选择审阅操作…'))
   assert.deepEqual(selects[2].options, [
+    '返回',
     '批准并仅保存',
     '批准并在当前会话执行',
     '批准并新会话执行',
     '继续修改',
     '导出计划',
-    '返回',
   ])
   const allText = harness.calls
     .flatMap((call) => [call.title ?? '', call.message ?? '', ...(call.options ?? [])])
@@ -527,60 +257,9 @@ test('RPC dangerous confirm cancel returns to review hub and can safely go back'
     if (call.method === 'select' && call.title.startsWith('选择审阅操作')) return '批准并新会话执行'
     throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
   })
-  assert.equal(await withTimeout(review(harness.ctx, planFixture(), () => '', false)), 'back')
+  assert.equal(await withTimeout(review(harness.ctx, planFixture())), 'back')
   assert.equal(mainSelections, 2)
   assert.equal(harness.calls.filter((call) => call.method === 'confirm').length, 1)
-})
-
-test('RPC readOnly uses only built-in dialogs and loads task detail on demand', async () => {
-  const detailCalls: string[] = []
-  let sawDetailBody = false
-  let finishedTaskDetail = false
-  const harness = createRpcCtx((call) => {
-    if (call.method !== 'select') throw new Error('readOnly flow must not confirm')
-    assert.ok(call.title && call.options)
-    if (call.title.startsWith('【计划审阅】')) {
-      if (call.options.includes('打开任务详情…')) {
-        if (call.title.includes('选择只读操作') || finishedTaskDetail) return '选择只读操作…'
-        return '打开任务详情…'
-      }
-      throw new Error('unexpected main page')
-    }
-    if (call.title.includes('选择任务')) {
-      if (finishedTaskDetail) return '返回'
-      return call.options.find((option) => option.includes('1. 实现审阅组件'))
-    }
-    if (call.title.startsWith('【任务详情】（')) {
-      if (call.title.includes('DETAIL_BODY')) sawDetailBody = true
-      if (!sawDetailBody && call.options.includes('下一页')) return '下一页'
-      finishedTaskDetail = true
-      return '返回'
-    }
-    if (call.title.includes('选择只读操作')) {
-      assert.deepEqual(call.options, ['导出计划', '返回'])
-      return '导出计划'
-    }
-    throw new Error(`unexpected RPC readOnly call: ${JSON.stringify(call)}`)
-  })
-  const result = await withTimeout(
-    review(
-      harness.ctx,
-      planFixture(),
-      (id) => {
-        detailCalls.push(id)
-        return 'DETAIL_BODY'
-      },
-      true,
-    ),
-  )
-  assert.equal(result, 'export')
-  assert.equal(sawDetailBody, true, 'task detail body is reachable through RPC pagination')
-  assert.deepEqual(detailCalls, ['T1'])
-  assert.equal(harness.calls.filter((call) => call.method === 'confirm').length, 0)
-  assert.equal(
-    harness.calls.some((call) => call.method === 'custom'),
-    false,
-  )
 })
 
 test('RPC missing, throwing, or malformed confirm exits safely without looping', async () => {
@@ -620,7 +299,7 @@ test('RPC missing, throwing, or malformed confirm exits safely without looping',
     const harness = createGuardedRpcCtx(selectHandler, 6)
     mode.setup(harness.ctx)
     const result = await withTimeout(
-      review(harness.ctx, planFixture(), () => 'detail', false),
+      review(harness.ctx, planFixture()),
       500,
     )
     assert.equal(result, 'back', mode.name)
@@ -636,7 +315,7 @@ test('RPC rejects unavailable, throwing, malformed, and unknown select responses
   let harness = createGuardedRpcCtx(() => '不存在的选项', 3)
   assert.equal(
     await withTimeout(
-      review(harness.ctx, planFixture(), () => '', false),
+      review(harness.ctx, planFixture()),
       500,
     ),
     'back',
@@ -647,7 +326,7 @@ test('RPC rejects unavailable, throwing, malformed, and unknown select responses
   harness = createGuardedRpcCtx(() => 42, 3)
   assert.equal(
     await withTimeout(
-      review(harness.ctx, planFixture(), () => '', false),
+      review(harness.ctx, planFixture()),
       500,
     ),
     'back',
@@ -674,7 +353,7 @@ test('RPC rejects unavailable, throwing, malformed, and unknown select responses
   }
   assert.equal(
     await withTimeout(
-      review(throwingCtx, planFixture(), () => '', false),
+      review(throwingCtx, planFixture()),
       500,
     ),
     'back',
@@ -695,145 +374,11 @@ test('RPC rejects unavailable, throwing, malformed, and unknown select responses
   }
   assert.equal(
     await withTimeout(
-      review(missingSelectCtx, planFixture(), () => '', false),
+      review(missingSelectCtx, planFixture()),
       500,
     ),
     'back',
   )
-})
-
-test('RPC task and decision navigation terminate on invalid choices and last-page pagination', async () => {
-  const mainNext = createGuardedRpcCtx(() => '下一页', 40)
-  assert.equal(
-    await withTimeout(
-      review(mainNext.ctx, planFixture(), () => '', false),
-      500,
-    ),
-    'back',
-  )
-  assert.equal(mainNext.state.exceeded, false, 'main pagination must stop at the last page')
-  assert.ok(mainNext.state.total >= 2 && mainNext.state.total <= 20)
-
-  const invalidTask = createGuardedRpcCtx((call) => {
-    if (call.method !== 'select') throw new Error('unexpected confirm')
-    if (call.title?.startsWith('【计划审阅】')) return '打开任务详情…'
-    if (call.title?.includes('选择任务')) return '不存在的任务'
-    throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
-  }, 8)
-  assert.equal(
-    await withTimeout(
-      review(invalidTask.ctx, planFixture(), () => '', false),
-      500,
-    ),
-    'back',
-  )
-  assert.equal(invalidTask.state.exceeded, false)
-  assert.equal(invalidTask.state.total, 2)
-
-  const invalidDetail = createGuardedRpcCtx((call) => {
-    if (call.method !== 'select') throw new Error('unexpected confirm')
-    if (call.title?.startsWith('【计划审阅】')) return '打开任务详情…'
-    if (call.title?.includes('选择任务')) {
-      return call.options?.find((option) => option.includes('1. 实现审阅组件'))
-    }
-    if (call.title?.startsWith('【任务详情】（')) return '不存在的详情操作'
-    throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
-  }, 8)
-  assert.equal(
-    await withTimeout(
-      review(invalidDetail.ctx, planFixture(), () => 'detail', false),
-      500,
-    ),
-    'back',
-  )
-  assert.equal(invalidDetail.state.exceeded, false)
-  assert.equal(invalidDetail.state.total, 3)
-
-  const manyTasks = planFixture({
-    decisions: [],
-    tasks: Array.from({ length: 9 }, (_, index) => ({
-      id: `T${index + 1}`,
-      title: `任务 ${index + 1}`,
-      dependsOn: [],
-    })),
-  })
-  let taskListSelections = 0
-  const taskPagination = createGuardedRpcCtx((call) => {
-    if (call.method !== 'select') throw new Error('unexpected confirm')
-    if (call.title?.startsWith('【计划审阅】')) return '打开任务详情…'
-    if (call.title?.includes('选择任务')) {
-      taskListSelections += 1
-      return '下一页'
-    }
-    throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
-  }, 8)
-  assert.equal(
-    await withTimeout(
-      review(taskPagination.ctx, manyTasks, () => '', false),
-      500,
-    ),
-    'back',
-  )
-  assert.equal(taskPagination.state.exceeded, false)
-  assert.equal(taskListSelections, 2, 'task pagination advances once and rejects an unoffered next page')
-
-  const manyDecisions = planFixture({
-    tasks: [],
-    decisions: Array.from({ length: 9 }, (_, index) => ({ id: `D${index + 1}`, text: `决策 ${index + 1}` })),
-  })
-  let decisionListSelections = 0
-  const decisionPagination = createGuardedRpcCtx((call) => {
-    if (call.method !== 'select') throw new Error('unexpected confirm')
-    if (call.title?.startsWith('【计划审阅】')) return '打开决策详情…'
-    if (call.title?.includes('选择决策')) {
-      decisionListSelections += 1
-      return '下一页'
-    }
-    throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
-  }, 8)
-  assert.equal(
-    await withTimeout(
-      review(decisionPagination.ctx, manyDecisions, () => '', false),
-      500,
-    ),
-    'back',
-  )
-  assert.equal(decisionPagination.state.exceeded, false)
-  assert.equal(decisionListSelections, 2, 'decision pagination must stop at the last page')
-
-  const longDetail = Array.from({ length: 90 }, (_, index) => `详情行 ${index + 1}`).join('\n')
-  let detailLoads = 0
-  let detailSelections = 0
-  const detailPagination = createGuardedRpcCtx((call) => {
-    if (call.method !== 'select') throw new Error('unexpected confirm')
-    if (call.title?.startsWith('【计划审阅】')) return '打开任务详情…'
-    if (call.title?.includes('选择任务')) {
-      return call.options?.find((option) => option.includes('1. 实现审阅组件'))
-    }
-    if (call.title?.startsWith('【任务详情】（')) {
-      detailSelections += 1
-      return '下一页'
-    }
-    throw new Error(`unexpected RPC call: ${JSON.stringify(call)}`)
-  }, 40)
-  assert.equal(
-    await withTimeout(
-      review(
-        detailPagination.ctx,
-        planFixture(),
-        () => {
-          detailLoads += 1
-          return longDetail
-        },
-        false,
-      ),
-      500,
-    ),
-    'back',
-  )
-  assert.equal(detailPagination.state.exceeded, false, 'detail pagination must stop at the last page')
-  assert.ok(detailSelections >= 2 && detailSelections <= 20)
-  assert.equal(detailLoads, 1, 'detail loader is cached during RPC pagination')
 })
 
 function createPanelHarness(
@@ -1066,18 +611,134 @@ test('shared panel state is isolated by the actual UI instance across bundles', 
   assert.equal(second.tui.layoutRoot, second.originalRoot)
 })
 
-test('short plans skip empty review sections in TUI and RPC', async () => {
-  const plan = planFixture({ decisions: [], tasks: [], changes: [], acceptance: [] })
-  const tui = createTuiHarness(plan)
-  const text = plain(render(tui))
-  assert.doesNotMatch(text, /关键决策|任务 \(0\)|变更摘要|验收标准/)
-  assert.match(text, /批准并仅保存/)
-  press(tui, 'escape')
-  assert.equal(await withTimeout(tui.resultPromise), 'back')
+test('TUI opens the Markdown document directly and safely defaults to back', async () => {
+  const h = createTuiHarness(planFixture())
+  assert.equal(h.options.overlay, true)
+  const text = plain(render(h))
+  assert.match(text, /计划审阅 · 中文审阅计划/)
+  assert.match(text, /## 方案/)
+  assert.match(text, /- 使用原生 TUI/)
+  assert.doesNotMatch(text, /关键决策|任务清单|变更摘要|验收标准/)
+  press(h, 'enter')
+  assert.equal(h.doneCalls, 0)
+  assert.match(plain(render(h)), /› 返回/)
+  press(h, 'escape')
+  assert.match(plain(render(h)), /## 方案/)
+  press(h, 'tab')
+  press(h, 'enter', 2)
+  assert.equal(await withTimeout(h.resultPromise), 'back')
+  assert.equal(h.doneCalls, 1)
+})
 
-  const rpc = createRpcCtx(({ options }) => options?.includes('下一页') ? '下一页' : '返回')
-  assert.equal(await review(rpc.ctx, plan, () => ''), 'back')
-  assert.equal(rpc.calls.length, 2)
-  assert.match(rpc.calls[1].title!, /计划正文/)
-  assert.doesNotMatch(JSON.stringify(rpc.calls), /打开任务|打开决策|验收标准/)
+test('TUI selection is explicit and execution additionally requires Y', async () => {
+  const actions = ['back', 'save', 'execute', 'fresh', 'revise', 'export']
+  for (const [index, action] of actions.entries()) {
+    const h = createTuiHarness(planFixture())
+    render(h)
+    press(h, 'tab')
+    press(h, 'down', index)
+    press(h, 'enter')
+    if (action === 'execute' || action === 'fresh') {
+      assert.equal(h.doneCalls, 0)
+      assert.match(plain(render(h)), /确认批准并/)
+      press(h, 'enter')
+      assert.equal(h.doneCalls, 0)
+      assert.match(plain(render(h)), /› 返回/)
+      press(h, 'down', index)
+      press(h, 'enter')
+      h.component.handleInput('Y')
+    }
+    assert.equal(await withTimeout(h.resultPromise), action)
+    assert.equal(h.doneCalls, 1)
+  }
+})
+
+test('TUI wraps wide Markdown, scrolls, resizes and restores the reading position after the menu', async () => {
+  const body = '开头\n' + '中文🙂ABC'.repeat(300) + '\n最后一行'
+  const h = createTuiHarness(planFixture({body}), {rows: 12})
+  const first = render(h, 42)
+  assert.ok(first.length <= 10 && first.every(line => visibleWidth(line) <= 42))
+  assert.match(plain(first), /开头/)
+  press(h, 'pageDown')
+  assert.doesNotMatch(plain(render(h, 42)), /开头/)
+  press(h, 'pageUp')
+  assert.equal(plain(first), plain(render(h, 42)))
+  h.component.handleMouse({type: 'wheel', wheelDelta: 1})
+  assert.doesNotMatch(plain(render(h, 42)), /开头/)
+  press(h, 'end')
+  const end = plain(render(h, 42))
+  assert.match(end, /最后一行/)
+  press(h, 'tab')
+  press(h, 'escape')
+  assert.equal(plain(render(h, 42)), end)
+  h.tui.terminal.rows = 7
+  const narrow = render(h, 22)
+  assert.ok(narrow.length <= 5 && narrow.every(line => visibleWidth(line) <= 22))
+  press(h, 'home')
+  assert.match(plain(render(h, 22)), /开头/)
+  press(h, 'escape')
+  assert.equal(await withTimeout(h.resultPromise), 'back')
+})
+
+test('TUI strips unsafe terminal sequences while retaining Markdown indentation', async () => {
+  const h = createTuiHarness(planFixture({
+    title: '安全标题\x1b[31m红字\x1b[0m\x1b]0;TITLE_PWN\x07\u202eRTL',
+    body: '安全正文\x1b]8;;https://evil.test\x07链接\x1b]8;;\x07\r\n    code\x1b[2J\u2066',
+  }))
+  const raw = render(h).join('\n')
+  assert.doesNotMatch(raw, /\x1b\[31m|\x1b\[2J|\x07|TITLE_PWN|evil.test|\u202e|\u2066/)
+  assert.match(plain(raw), /安全正文链接/)
+  assert.match(plain(raw), /    code/)
+  press(h, 'escape')
+  assert.equal(await withTimeout(h.resultPromise), 'back')
+})
+
+test('read-only review restricts TUI and RPC to export or back, even with an unsafe host', async () => {
+  const h = createTuiHarness(planFixture(), {readOnly: true})
+  assert.match(plain(render(h)), /只读/)
+  press(h, 'tab')
+  const text = plain(render(h))
+  assert.doesNotMatch(text, /批准并|继续修改/)
+  assert.match(text, /导出计划/)
+  press(h, 'down')
+  press(h, 'enter')
+  assert.equal(await withTimeout(h.resultPromise), 'export')
+  const unsafe: any = {mode: 'tui', hasUI: true, ui: {custom: async () => 'execute'}}
+  assert.equal(await review(unsafe, planFixture(), true), 'back')
+  const rpc = createRpcCtx(({title}) => title?.startsWith('【计划审阅】') ? '选择只读操作…' : '导出计划')
+  assert.equal(await review(rpc.ctx, planFixture(), true), 'export')
+  assert.deepEqual(rpc.calls[1].options, ['返回', '导出计划'])
+  assert.deepEqual(rpc.calls[0].options, ['选择只读操作…', '返回'])
+  assert.match(rpc.calls[0].title!, /## 方案/)
+})
+
+test('RPC displays the entire body once across pages and rejects out-of-range navigation', async () => {
+  const body = Array.from({length: 80}, (_, n) => '行-' + n + '-结束').join('\n')
+  const rpc = createGuardedRpcCtx(() => '下一页', 10)
+  assert.equal(await review(rpc.ctx, planFixture({body})), 'back')
+  assert.equal(rpc.state.exceeded, false)
+  assert.equal(rpc.calls.length, 6)
+  const lines = rpc.calls.flatMap(call => call.title!.split('\n').slice(3))
+  assert.equal(lines.join('\n'), body)
+})
+
+test('review uses native dialogs if the overlay fails and never prompts in headless mode', async () => {
+  const rpc = createRpcCtx(({title}) => title?.startsWith('【计划审阅】') ? '选择审阅操作…' : '批准并仅保存')
+  rpc.ctx.mode = 'tui'
+  assert.equal(await review(rpc.ctx, planFixture()), 'save')
+  assert.equal(rpc.calls.length, 3)
+  rpc.ctx.hasUI = false
+  assert.equal(await review(rpc.ctx, planFixture()), 'back')
+  assert.equal(rpc.calls.length, 3)
+})
+
+test('TUI refuses invisible actions when the window is too small', async () => {
+  const h = createTuiHarness(planFixture(), { rows: 4 })
+  assert.match(plain(render(h)), /请扩大窗口/)
+  press(h, 'tab')
+  press(h, 'down')
+  press(h, 'enter')
+  assert.equal(h.doneCalls, 0)
+  press(h, 'escape')
+  assert.equal(await withTimeout(h.resultPromise), 'back')
 })

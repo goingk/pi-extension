@@ -1,11 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { SessionManager, createGrepTool } from '@earendil-works/pi-coding-agent'
 import planMode from '../pi-plan-mode/src/index.ts'
 import questionnaire from '../pi-questionnaire/src/index.ts'
-import { detailPath, readDetail, storeDir } from '../pi-plan-mode/src/common/storage.ts'
 import { home, harness, sample } from './harness.ts'
 
 // Commands launch through a displayed custom message. Keep the real session entry
@@ -14,16 +13,16 @@ function trackActions(app) {
   const actions = []
   const send = app.runtime.sendMessage
   app.runtime.sendMessage = (message, options) => {
-    if (options?.triggerTurn || message.customType === 'pw:plan:action') actions.push({ message, options })
+    if (options?.triggerTurn || message.customType === 'pw:plan:action:v2') actions.push({ message, options })
     return send(message, options)
   }
   return () => {
     assert.deepEqual(app.messages, [])
-    const entries = app.sm.getBranch().filter((e) => e.customType === 'pw:plan:action')
+    const entries = app.sm.getBranch().filter((e) => e.customType === 'pw:plan:action:v2')
     assert.equal(entries.length, actions.length)
     for (const { message, options } of actions) {
       assert.equal(options.triggerTurn, true)
-      assert.equal(message.customType, 'pw:plan:action')
+      assert.equal(message.customType, 'pw:plan:action:v2')
       assert.equal(message.display, true)
       assert.equal(message.content, 'Start approved plan v' + app.plan().revision + '.')
       assert.match(message.details.label, /开始执行已批准的方案/)
@@ -52,7 +51,7 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
     'todo_list',
     'todo_get',
     'todo_status',
-    'todo_edit',
+    'todo_create', 'todo_edit',
     'todo_delegate',
     'shell',
     'evaluate',
@@ -67,15 +66,10 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
   await command('plan', 'settings')
   assert.equal((await fire('tool_call', { toolName: 'ask_user_question' })).length, 1)
   assert.deepEqual(await fire('before_agent_start'), [])
-  await tool('plan_submit', sample)
-  const index = await tool('plan_read')
-  assert.doesNotMatch(JSON.stringify(index), /独有标记/)
-  const body = await tool('plan_read', { view: 'task', taskId: 'T1', section: 'constraints' })
-  assert.match(body.content[0].text, /## Constraints[\s\S]*独有标记1/)
-  assert.doesNotMatch(body.content[0].text, /必须遵守|任务详情/)
-  const display = a.tools.get('plan_read').definition.renderResult(body, {}, {}, {}).render(100).join(' ')
-  assert.match(display, /必须遵守.*独有标记1/)
-  assert.doesNotMatch(JSON.stringify(body), /独有标记2|并发10/)
+  await tool('plan_write', sample)
+  const document = JSON.parse((await tool('plan_read')).content[0].text)
+  assert.deepEqual(document, { body: sample.body, status: 'ready', baseDraft: a.plan().draftId })
+  assert.equal(a.plan().title, '登录')
   sm.appendMessage({ role: 'user', content: '继续', timestamp: Date.now() })
   sm.appendCompaction('测试压缩', sm.getLeafId(), 4096)
   await fire('session_compact')
@@ -85,13 +79,13 @@ test('native SDK callbacks enforce read-only planning, optional questionnaire, c
   assert.match(tail.content, /Confirm key trade-offs and acceptance criteria/)
   assert.match(tail.content, /Delegate only read-only research/)
   assert.match(tail.content, /Do not implement until the user approves and starts/)
-  assert.doesNotMatch(tail.content, /plan_read|plan_submit|[一-龥]/)
+  assert.doesNotMatch(tail.content, /plan_read|plan_write|plan_edit|[一-龥]/)
   assert.deepEqual(await fire('before_agent_start'), [])
   assert.doesNotMatch(JSON.stringify(tail), /独有标记/)
   await command('plan', 'approve')
   assert.equal(a.plan().status, 'saved')
   assert.equal(launches(), 0)
-  await assert.rejects(tool('plan_submit', sample), /Tool unavailable in this phase/)
+  await assert.rejects(tool('plan_write', sample), /Tool unavailable in this phase/)
   assert.match(a.notices.at(-1).text, /当前阶段不可用/)
   const saved = (await fire('before_agent_start'))[0].message
   assert.match(saved.content, /Await user start/)
@@ -107,7 +101,7 @@ test('approval and launch are independent, display/export are local, no silent c
   const a = await harness([planMode])
   const launches = trackActions(a)
   await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
+  await a.tool('plan_write', sample)
   const req = { ctx: a.ctx }
   a.events.emit('pw:plan:implement', req)
   assert.equal(req.handled, undefined)
@@ -118,7 +112,7 @@ test('approval and launch are independent, display/export are local, no silent c
   assert.equal(launches(), 0)
   const output = join(home, 'export.md')
   await a.command('plan', 'export ' + output)
-  assert.match(readFileSync(output, 'utf8'), /独有标记1/)
+  assert.equal(readFileSync(output, 'utf8'), sample.body)
   await a.command('plan', 'export ' + output)
   assert.match(a.errors().at(-1).text, /已存在/)
   await a.command('plan', 'approve')
@@ -139,7 +133,7 @@ test('fresh handoff only copies the approved plan, not parent conversation; tick
   a.sm.appendMessage({ role: 'user', content: '旧历史', timestamp: Date.now() })
   const launches = trackActions(a)
   await a.command('plan', 'start')
-  await a.tool('plan_submit', sample)
+  await a.tool('plan_write', sample)
   await a.command('plan', 'approve')
   let b, ticket, freshLaunches
   a.ctx.ui.confirm = async () => true
@@ -151,6 +145,22 @@ test('fresh handoff only copies the approved plan, not parent conversation; tick
     assert.equal(b.plan().status, 'handoff')
     assert.equal(b.plan().approvalId, a.plan().approvalId)
     assert.equal(freshLaunches(), 0)
+    await assert.rejects(b.tool('plan_write', sample), /Tool unavailable/)
+    await assert.rejects(b.tool('write'), /Tool denied/)
+    const copied = SessionManager.inMemory(home)
+    copied.appendCustomEntry('pw:plan:v2', { pw: 1, owner: b.plan().owner, value: structuredClone(b.plan()) })
+    const other = await harness([planMode], copied)
+    const otherLaunches = trackActions(other)
+    await other.command('plan', 'receive ' + b.plan().handoff)
+    assert.match(other.errors()[0].text, /交接标记无效/)
+    assert.equal(otherLaunches(), 0)
+    await other.command('plan', 'revise')
+    await other.command('plan', 'exit')
+    assert.equal(other.plan().status, 'saved')
+    assert.equal(other.plan().handoff, undefined)
+    await other.command('plan', 'receive ' + b.plan().handoff)
+    assert.match(other.errors().at(-1).text, /交接标记无效/)
+    assert.equal(otherLaunches(), 0)
     await opts.withSession({
       sendUserMessage: async (m, options) => {
         assert.equal(options.expandPromptTemplates, true)
@@ -168,14 +178,11 @@ test('fresh handoff only copies the approved plan, not parent conversation; tick
   assert.equal(b.plan().status, 'running')
   assert.notEqual(a.plan().owner, b.plan().owner)
   assert.equal(freshLaunches(), 1)
-  assert.doesNotMatch(JSON.stringify(b.sm.getBranch()), /旧历史|独有标记/)
-  assert.doesNotMatch(JSON.stringify(b.sm.buildSessionProjection().messages), /旧历史|独有标记|plan receive/)
+  assert.doesNotMatch(JSON.stringify(b.sm.getBranch()), /旧历史/)
+  assert.doesNotMatch(JSON.stringify(b.sm.buildSessionProjection().messages), /旧历史|plan receive/)
   assert.equal(b.plan().handoff, undefined)
   assert.deepEqual(b.errors(), [])
-  const detail = b.plan().tasks[0].detail
-  assert.match(readDetail(b.ctx, detail), /独有标记1/)
-  assert.notEqual(detailPath(a.ctx, detail), detailPath(b.ctx, detail))
-  assert.equal(existsSync(join(storeDir(b.plan().owner), 'handoff.json')), false)
+  assert.equal(b.plan().body, sample.body)
   await b.command('plan', ticket)
   assert.equal(freshLaunches(), 1)
   assert.match(b.errors()[0].text, /交接标记无效/)
@@ -239,7 +246,7 @@ test('settings edit exact permissions, cancel safely, keep other keys and enforc
   assert.match(a.notices.at(-1).text, /未允许读取该技能/)
   assert.equal(await blocked('read', { path: 'other.md' }), false)
   assert.equal((await a.fire('input', { text: '/skill:restricted foo' }))[0].action, 'handled')
-  await a.tool('plan_submit', sample)
+  await a.tool('plan_write', sample)
   await a.command('plan', 'approve')
   assert.ok(await blocked('read', { path: skill }))
   await assert.rejects(a.tool('plan_read', { view: 'grep', pattern: 'secret' }), /grep denied during planning/)
@@ -278,31 +285,19 @@ test('Plan phase note is independent of optional tools and permissions', async (
   await a.command('plan', 'start')
   const note = (await a.fire('before_agent_start'))[0].message
   a.append(note)
-  a.runtime.getActiveTools = () => ['ask_user_question', 'todo_list', 'todo_get', 'todo_status', 'todo_edit', 'spawn_agent', 'plan_read']
+  a.runtime.getActiveTools = () => ['ask_user_question', 'todo_list', 'todo_get', 'todo_status', 'todo_create', 'todo_edit', 'spawn_agent', 'plan_read']
   assert.deepEqual(await a.fire('before_agent_start'), [])
   const b = await harness([planMode, questionnaire])
   await b.command('plan', 'start')
   assert.equal((await b.fire('before_agent_start'))[0].message.content, note.content)
-  await a.tool('plan_submit', sample)
+  await a.tool('plan_write', sample)
   await a.command('plan', 'approve')
   await a.command('plan', 'implement')
   const running = (await a.fire('before_agent_start'))[0].message
-  assert.doesNotMatch(running.content, /todo_|ask_user_question|spawn_agent|Explorer|独有标记|技术路线|并发10/)
+  assert.doesNotMatch(running.content, /todo_|ask_user_question|spawn_agent|Explorer|work:/)
   assert.match(running.content, /Approved plan started/)
-  const index = JSON.parse(running.content.split('\n')[1])
-  const approved = JSON.parse((await a.tool('plan_read')).content[0].text)
-  assert.match(index.next, /omitted.*plan_read.*"plan"/)
-  assert.deepEqual(index, {
-    next: index.next,
-    planId: approved.planId,
-    revision: approved.revision,
-    goal: sample.goal,
-    constraints: sample.constraints,
-    acceptance: sample.acceptance,
-    tasks: approved.tasks.map(({ id, title, dependsOn, detail, ref }) => ({
-      id, title, dependsOn, counts: detail.counts, ref,
-    })),
-  })
+  assert.ok(running.content.includes(sample.body))
+  assert.equal(JSON.parse((await a.tool('plan_read')).content[0].text).body, sample.body)
   a.append(running)
   a.runtime.getActiveTools = () => ['plan_read']
   assert.deepEqual(await a.fire('before_agent_start'), [])
@@ -322,4 +317,17 @@ test('allowing a replacement grep tool cannot silently re-enable Pi’s original
   await a.fire('before_agent_start')
   assert.equal(await denied('grep'), false)
   assert.equal(await denied('plan_read', { view: 'grep' }), true)
+})
+
+test('long plans use an explicit document read at launch', async () => {
+  const a = await harness([planMode])
+  await a.command('plan', 'start')
+  const body = '# 长计划\n\n' + '保留全文。'.repeat(2000) + '末尾验收'
+  await a.tool('plan_write', { body, status: 'ready' })
+  await a.command('plan', 'approve')
+  await a.command('plan', 'implement')
+  const note = (await a.fire('before_agent_start'))[0].message
+  assert.match(note.content, /plan_read\(\{\}\).*pause/)
+  assert.doesNotMatch(note.content, /保留全文|末尾验收/)
+  assert.equal(JSON.parse((await a.tool('plan_read')).content[0].text).body, body)
 })

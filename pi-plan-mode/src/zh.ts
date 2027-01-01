@@ -5,8 +5,6 @@ const errors = new Map([
   ['Missing baseDraft. Use the latest receipt or plan_read({})', '请提供最近一次写入或读取返回的草稿标识'],
   ['Stale draft. Read again with plan_read({})', '草案已更新，请重新读取'],
   ['Supply body or mark the existing draft ready', '请填写正文或将已有草稿提交审阅'],
-  ['Text not found. Use exact oldText from plan_read({})', '未找到要替换的原文，请核对当前草稿'],
-  ['Ambiguous oldText. Include more surrounding text', '匹配到多处原文，请补充上下文以唯一定位'],
   ['Use {} to read the plan', '读取方案正文无需参数'],
   ['ls does not accept a pattern', '列目录时不能指定搜索条件'],
   ['Supply a search pattern', '请填写查找或搜索条件'],

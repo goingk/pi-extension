@@ -7,12 +7,11 @@ import { applyChanges, operation, readTodo, type TodoCtx } from './core.ts'
 import { StaleVersion } from './state.ts'
 import { errorZh, renderReadText, renderUpdateText, safeText } from './render.ts'
 import { STATUSES } from './types.ts'
-import type { Patch, ReadOptions, ReadSummary, Section, TaskChange, TaskSummary, UpdateInput, UpdateResult } from './types.ts'
+import type { ReadOptions, ReadSummary, TaskChange, TaskSummary, UpdateInput, UpdateResult } from './types.ts'
 
 const str = T.String()
 const opt = T.Optional
 const strict = { additionalProperties: false }
-const section = T.Enum(sections)
 const workRef = T.String({ pattern: '^work:' })
 const detail = T.Object({
   constraints: opt(T.Array(str)),
@@ -34,15 +33,11 @@ const createParams = T.Object({
 }, strict)
 const change = T.Union([
   T.Object({
-    op: T.Enum(['patch']), id: str, title: opt(str),
+    op: opt(T.Enum(['patch'])), id: str, title: opt(str),
     goal: opt(T.String({ description: 'Omit to keep, "" clears.' })),
-    ...links,
+    ...links, detail: opt(T.Object(detail.properties, { ...strict, minProperties: 1 })),
   }, strict),
   T.Object({ op: T.Enum(['remove']), id: str }, strict),
-  T.Object({ op: T.Enum(['add_detail']), id: str, section, text: str }, strict),
-  T.Object({ op: T.Enum(['replace_detail']), id: str, section, itemId: str, text: str }, strict),
-  T.Object({ op: T.Enum(['remove_detail']), id: str, section, itemId: str }, strict),
-  T.Object({ op: T.Enum(['move_detail']), id: str, section, itemId: str, to: section }, strict),
 ])
 const listParams = T.Object({}, strict)
 const taskId = T.String({ pattern: '\\S' })
@@ -136,7 +131,7 @@ function prepareEdit(args: any) {
       recover(Error('Missing version'))
     if (i < 0) throw Error('Invalid batch. Supply version and a non-empty changes array')
     const row = args.changes[i]
-    const schema = change.anyOf.find(s => Value.Check(s.properties.op, row?.op))
+    const schema = row?.op === undefined ? change.anyOf[0] : change.anyOf.find(s => Value.Check(s.properties.op, row?.op))
     const issue = schema && Value.Errors(schema, row)[0]
     let hint = issue ? (issue.instancePath + ' ' + issue.message).trim() : 'Unknown operation'
     if (row?.op === 'add')
@@ -145,6 +140,8 @@ function prepareEdit(args: any) {
       hint = 'Missing task id. Use todo_list({}) for IDs and titles.'
     else if (row?.status !== undefined || ['status', 'start', 'pending', 'complete', 'block', 'unblock', 'reopen', 'cancel'].includes(row?.op))
       hint = statusUsage
+    else if (typeof row?.op === 'string' && row.op.endsWith('_detail'))
+      hint = 'Use {id,detail:{constraints:[...]}}. Include the whole changed section.'
     else if (row?.op === 'update')
       hint = 'Use patch with id and the fields to change.'
     else if (['archive', 'clear', 'restore'].includes(row?.op))
@@ -160,48 +157,12 @@ function prepareEdit(args: any) {
   return args
 }
 
-// The public list is flat. Fold consecutive item edits into the corresponding
-// logical update, preserving both operation order and the 100-change budget.
-type DetailEdit = {
-  op: 'add_detail' | 'replace_detail' | 'remove_detail' | 'move_detail'
-  id: string
-  section: Section
-  itemId?: string
-  to?: Section
-  text?: string
-}
-
-function isDetail(row: TaskChange | DetailEdit): row is DetailEdit {
-  return ['add_detail', 'replace_detail', 'remove_detail', 'move_detail'].includes(row.op)
-}
-
-function batch(input: { version?: number, changes: (TaskChange | DetailEdit)[] }) {
-  const changes: UpdateInput['changes'] = []
-  const groups: number[] = []
-  for (const row of input.changes) {
-    if (!isDetail(row)) {
-      if ('detailPatch' in row) throw Error('Use detail operations for item edits')
-      groups.push(changes.length)
-      changes.push(row.op === 'patch' ? { ...row, op: 'update' } : { ...row })
-      continue
-    }
-    const { op, id, itemId, ...fields } = row
-    const prev = changes.at(-1)
-    const update: TaskChange = prev?.op === 'update' && prev.id === id ? prev : { op: 'update', id }
-    if (update !== prev) changes.push(update)
-    groups.push(changes.length - 1)
-    update.detailPatch ??= []
-    update.detailPatch.push({ op: op.slice(0, -7), ...fields, ...(itemId !== undefined ? { id: itemId } : {}) } as Patch)
-  }
-  return { input: { ...input, changes }, groups }
-}
-
 const descriptions = {
   todo_list: 'Find task IDs or check progress. Known IDs need no list lookup. todo_get also returns version.',
-  todo_get: 'Get task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to check the link. Local section "all" includes details, item IDs and evidence. After writes use applied and version. Reread only on request or for missing data.',
+  todo_get: 'Get task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to check the link. Local section "all" includes details and evidence. After writes use applied and version. Reread only on request or for missing data.',
   todo_status: 'Set {id,status} directly or atomic changes in order. reason only for blocked. For completed omit evidence unless given an explicit result to record. Reopen with pending before edits. Finish children first.',
   todo_create: 'Create or append pending tasks in order (atomic). Keep id separate from title. Put parents and prerequisites first. dependsOn uses local IDs.',
-  todo_edit: 'Patch or remove existing tasks and edit details in order (atomic). dependsOn uses local IDs. refs replaces direct sources.',
+  todo_edit: 'Patch by id or remove with op=remove (atomic). Replace each supplied detail section with its full string array; [] clears it. Omit unchanged fields.',
 }
 const info = {
   todo_list: '查看当前待办清单和进度',
@@ -273,7 +234,7 @@ function readHint({ message, ref, item, detailError }: ReadSummary, full: boolea
   const hints: string[] = []
   const closed = item.status === 'completed' || item.status === 'cancelled'
   if (full && item.detail && !detailError && !closed)
-    hints.push('All sections included. Edit with these item IDs and version.')
+    hints.push('All sections included. Replace only changed sections using the current version.')
   if (item.refs?.length)
     hints.push('Read sources with sources[].ref alone. Source IDs are external.')
   if (item.ref && !detailError) {
@@ -314,7 +275,7 @@ function recover(error: unknown, current?: string): never {
   else if (/Missing version|Stale version/.test(message))
     tip = 'No changes saved. Check the targets and retry with version at the top level.' + (current ? '\n' + current : '')
   else if (/Item not found|detail item/i.test(message))
-    tip = 'Use todo_get({id:"...", section:"all"}) to check the itemId and section.'
+    tip = 'Use todo_get({id:"...", section:"all"}) to check the current sections.'
   else if (/No (active )?list/i.test(message))
     tip = createUsage
   else if (/Unknown task|Missing task id|Invalid task id|Unknown parent|Unknown dependency|Task id exists/.test(message))
@@ -361,9 +322,9 @@ async function conflictTarget(ctx: ExtensionToolContext, changes: TaskChange[], 
   if (!validId(id) || !ctx.executeTool) return
   const rows = changes.filter(c => c.id === id)
   const evidence = rows.some(c => c.op === 'complete')
-  const detail = rows.some(c => c.detailPatch)
+  const detail = rows.some(c => c.detail)
   try {
-    const categories = new Set(rows.flatMap(c => c.detailPatch?.map(p => p.section) ?? []))
+    const categories = new Set(rows.flatMap(c => Object.keys(c.detail ?? {})))
     const section = categories.size === 1 ? [...categories][0] : 'all'
     const args = evidence || detail ? { id, section } : { id }
     const { isError, result } = await ctx.executeTool('todo_get', args)
@@ -389,37 +350,39 @@ async function conflictTarget(ctx: ExtensionToolContext, changes: TaskChange[], 
 
 async function write(
   pi: ExtensionAPI, ctx: ExtensionToolContext, kind: 'create' | 'edit' | 'status',
-  source: Parameters<typeof batch>[0], canGet: () => boolean,
+  input: UpdateInput, canGet: () => boolean,
 ) {
-  const { input, groups } = batch(source)
   let details: UpdateResult
   try {
     details = applyChanges(pi, ctx, input, 'unchangedTargets')
   } catch (error) {
     const current = error instanceof Error && (error instanceof StaleVersion || /Missing version, current v/.test(error.message))
       && canGet() ? await conflictTarget(ctx, input.changes, error) : undefined
-    // Locate rejected logical updates in the public (unfolded) request.
-    if (error instanceof Error && error.message.startsWith('Change '))
-      error.message = error.message.replace(/^Change (\d+) /, (s, n) => {
-        const first = groups.indexOf(Number(n) - 1)
-        const last = groups.lastIndexOf(Number(n) - 1)
-        return first < 0 ? s : 'Change ' + (first + 1) + (last > first ? '-' + (last + 1) : '') + ' '
-      })
     recover(error, current)
   }
-  // Report the submitted operations in order. The UI shows logical changes.
-  for (const row of details.applied) if (row.op === 'update') row.op = 'patch'
-  let patchIndex = 0
-  const applied = source.changes.map((entry, i) => {
-    const { op, warning, detailItemIds, ...row } = details.applied[groups[i]]
-    if (groups[i] !== groups[i - 1]) patchIndex = 0
-    if (isDetail(entry)) return {
-      op: entry.op, id: row.id, title: row.title, section: entry.section,
-      itemId: detailItemIds?.[patchIndex++], to: entry.to,
-      ...receiptPreview('text', entry.op === 'add_detail' || entry.op === 'replace_detail' ? entry.text : undefined),
+  // A creation receipt must not bypass independent read permissions or nested tool hooks.
+  if (kind === 'create' && canGet() && ctx.executeTool) {
+    for (const row of details.applied) {
+      if (!row.id) continue
+      try {
+        const { result, isError } = await ctx.executeTool('todo_get', { id: row.id })
+        const block = result.content[0]
+        if (isError || block?.type !== 'text') continue
+        const { version, item } = JSON.parse(block.text)
+        if (version === details.version && item?.id === row.id && typeof item.selfRef === 'string' && item.selfRef.startsWith('work:'))
+          row.selfRef = item.selfRef
+      } catch {
+        // Already committed. A denied or unavailable lookup only omits the optional handoff.
+      }
     }
+  }
+  const applied = details.applied.map((result, i) => {
+    if (result.op === 'update') result.op = 'patch'
+    const { op, warning, detailItemIds, ...row } = result
+    const entry = input.changes[i]
     return {
       op: kind === 'status' ? undefined : op, ...row,
+      ...(entry.op === 'update' && entry.detail && { replacedSections: Object.keys(entry.detail) }),
       ...receiptPreview('evidence', entry.op === 'complete' ? entry.evidence : undefined),
     }
   })
@@ -428,7 +391,6 @@ async function write(
   const compact = JSON.stringify(applied).length > 12000
   const rows = compact ? applied.map(row => {
     const { text, evidence, truncated, ...core } = row
-    if ('itemId' in core) return core
     const { goal, parentId, dependsOn, refs, reason, ...summary } = core
     return summary
   }) : applied
@@ -453,7 +415,8 @@ export function registerTools(pi: ExtensionAPI): void {
   let loadout: { hiddenTools: string[] } | undefined
   pi.on?.('before_agent_start', event => { loadout = event.systemPromptOptions })
   pi.on?.('agent_end', () => { loadout = undefined })
-  const canGet = () => !loadout?.hiddenTools?.includes('todo_get') && !!pi.getActiveTools?.().includes('todo_get')
+  const available = (name: string) => !loadout?.hiddenTools?.includes(name) && !!pi.getActiveTools?.().includes(name)
+  const canGet = () => available('todo_get')
 
   pi.registerTool({
     name: 'todo_list',
@@ -509,7 +472,7 @@ export function registerTools(pi: ExtensionAPI): void {
     prepareArguments: prepareCreate,
     async execute(_callId, args, _signal, _onUpdate, ctx) {
       const changes = prepareCreate(args).tasks.map(row => ({ ...row, op: 'add' }))
-      return write(pi, ctx, 'create', { changes }, canGet)
+      return write(pi, ctx, 'create', { changes }, () => available('spawn_agent') && canGet())
     },
     renderCall: () => new Text('创建待办', 0, 0),
     renderResult: renderWrite,
@@ -523,7 +486,10 @@ export function registerTools(pi: ExtensionAPI): void {
     parameters: editParams,
     prepareArguments: prepareEdit,
     async execute(_callId, args, _signal, _onUpdate, ctx) {
-      return write(pi, ctx, 'edit', prepareEdit(args), canGet)
+      const { version, changes } = prepareEdit(args)
+      return write(pi, ctx, 'edit', {
+        version, changes: changes.map(row => ({ ...row, op: row.op === 'remove' ? 'remove' : 'update' })),
+      }, canGet)
     },
     renderCall: () => new Text('编辑待办', 0, 0),
     renderResult: renderWrite,

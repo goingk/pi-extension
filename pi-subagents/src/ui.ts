@@ -327,7 +327,7 @@ export function createUI(pi: ExtensionAPI, api: PanelAPI) {
 export const toolInfo: Record<string, string> = {
   spawn_agent: '按角色异步派发子任务',
   list_agents: '查看角色、子任务和完整报告',
-  send_message: '补充指令或续接已完成的子任务',
+  followup_agent: '补充指令或续接已完成的子任务',
   wait_agent: '等待子任务并领取报告',
   stop_agent: '停止子任务',
   resume_agent: '恢复子任务',

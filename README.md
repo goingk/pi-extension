@@ -31,14 +31,14 @@ Pi 会记录本地路径，请保留所选目录。更新时在仓库中运行 `
 
 四个工作流插件在工具定义里用英文说明用途和参数。模型看到的固定提示、结果和错误使用英文，终端菜单和工具界面使用中文。用户原文、验证证据和子智能体报告保留原语言。插件没有额外的常驻工具使用指引，规划阶段、工作交接和状态变更仍会按需发送消息。Todo 详情文件使用英文标题，旧版中文标题仍可读取，内容未变化时会复用原文件。
 
-- 用户用 `/plan start` 手动进入规划。模型通过 `plan_write`、`plan_edit` 写入和修订一份 Markdown 方案，`plan_read({})` 读取正文。用 `/plan review` 审阅，`/plan approve` 批准并保存，`/plan implement` 在原会话实施，或 `/plan fresh` 在新会话实施。Plan 不发布工作项，也不会自动创建或改写待办。
+- 用户用 `/plan start` 手动进入规划。模型通过 `plan_write` 写入完整 Markdown 方案，`plan_read({})` 读取正文。用 `/plan edit` 手动修改。用 `/plan review` 审阅，`/plan approve` 批准并保存，`/plan implement` 在原会话实施，或 `/plan fresh` 在新会话实施。Plan 不发布工作项，也不会自动创建或改写待办。
 - 在 `/plan settings` 中逐项选择规划阶段的工具和技能。例如，启用 `ask_user_question` 可使用问卷，启用 `list_agents`、`spawn_agent`、`wait_agent` 可委派调查。工具开关不限制角色，委派只读调查时应选择具备相应权限的角色。切换工具和技能可能改变模型请求前缀。
 - 用 `todo_list({})` 查看清单，已知编号时用 `todo_get({id})` 直接读单项。`todo_create({tasks})` 批量创建或追加任务，`todo_edit({version, changes})` 编辑已有任务，`todo_status` 更新进度和结果。三个写入工具分别支持原子批量提交。清单归档、清空和恢复由用户在 `/todo` 中操作。
-- 委派使用 `spawn_agent`。可以只传 `role` 和 `task`，也可以传入工作项或待办的 `refs`。多个子智能体可关联同一项。委派默认只提供摘要、全局要求和分类索引，子智能体按权限读取所需详情。自动通知和 `wait_agent` 每份报告最多返回 4000 个字符，完整报告可用 `list_agents({id, run})` 查阅。
+- `spawn_agent` 的角色参数列出可用角色。委派时可直接使用创建待办回执中的 `applied[].selfRef`。可以只传 `role` 和 `task`，也可以传入工作项或待办的 `refs`。多个子智能体可关联同一项。委派默认只提供摘要、全局要求和分类索引，子智能体按权限读取所需详情。自动通知和 `wait_agent` 每份报告最多返回 4000 个字符，完整报告可用 `list_agents({id, run})` 查阅。
 
 工作索引随会话分支保存，详情文件保存在 Pi 用户目录下的 `task-details/`。停用某个插件后，其他插件仍可读取该分支已发布且可校验的引用。迁移时请同时保留 `sessions/`、`task-details/` 和角色配置 `subagents/`。若多个插件共用 Git 来源，卸载单项时只移除该子目录的登记，删除共享源码会影响所有引用它的插件。
 
-**升级提示**　Plan Mode 使用新的会话记录，不读取或迁移旧版结构化方案。如需留存，请在旧版中先导出 Markdown。`todo_edit` 不再接受 `add`，按工具名配置权限的角色如需创建任务，请单独授予 `todo_create`。
+**升级提示**　删除了模型工具 `plan_edit`。原 `send_message` 更名为 `followup_agent`，按名称授权的配置需要相应更新。`resume_agent` 仅用于显式恢复。`todo_edit` 改为按详情分类覆盖，原四种条目操作不再接受。Plan Mode 使用新的会话记录，不读取或迁移旧版结构化方案。如需留存，请在旧版中先导出 Markdown。`todo_edit` 不再接受 `add`，按工具名配置权限的角色如需创建任务，请单独授予 `todo_create`。
 
 ## 开发与验证
 

@@ -16,12 +16,6 @@ const writeParams = T.Object({
   baseDraft: T.Optional(baseDraft),
   status,
 }, { ...strict, minProperties: 1 })
-const editParams = T.Object({
-  oldText: T.String({ minLength: 1 }),
-  newText: T.String(),
-  baseDraft,
-  status,
-}, strict)
 const readParams = T.Object({
   view: T.Optional(T.Enum(['ls', 'grep', 'find'])),
   path: T.Optional(T.String({ description: 'Investigation root. Defaults to cwd.' })),
@@ -37,7 +31,6 @@ function checked<S extends TSchema>(schema: S, args: unknown): Static<S> {
   return args
 }
 const prepareRead = (args: unknown) => checked(readParams, args)
-const prepareEdit = (args: unknown) => checked(editParams, args)
 const prepareWrite = (args: unknown) => checked(writeParams, args)
 
 function result(value: unknown, uiText: string) {
@@ -69,7 +62,6 @@ export function attachTools(
     if (typeof reply === 'function') reply({
       plan_read: '查阅方案正文和项目资料',
       plan_write: '写入 Markdown 方案或提交审阅',
-      plan_edit: '局部修改 Markdown 方案或提交审阅',
     })
   })
   pi.on('tool_call', (ev, ctx) => {
@@ -80,7 +72,7 @@ export function attachTools(
       return { block: true as const, reason }
     }
     if ((name === 'plan_read' && (!p || p.status === 'archived')) ||
-        ((name === 'plan_write' || name === 'plan_edit') && !writable(p)))
+        (name === 'plan_write' && !writable(p)))
       return block('Tool unavailable in this phase')
     const input = ev.input as { path?: string; view?: string } | undefined
     if (name === 'plan_read' && input?.view && ['ls', 'grep', 'find'].includes(input.view) &&
@@ -135,23 +127,6 @@ export function attachTools(
     renderResult,
     async execute(_id, args, signal, _update, ctx) {
       return save(ctx, prepareWrite(args), signal)
-    },
-  })
-  pi.registerTool({
-    name: 'plan_edit',
-    label: '修改方案',
-    prepareLoadout,
-    exposure: 'model-only',
-    executionMode: 'sequential',
-    description:
-      'Replace one unique, exact passage of the Markdown plan. Empty newText deletes it. ' +
-      'Use baseDraft from the latest write, edit or read. Default draft, ready submits for user review.',
-    parameters: editParams,
-    prepareArguments: prepareEdit,
-    renderCall: (args) => new Text(args.status === 'ready' ? '修改并提交方案审阅' : '局部修改方案', 0, 0),
-    renderResult,
-    async execute(_id, args, signal, _update, ctx) {
-      return save(ctx, prepareEdit(args), signal)
     },
   })
   pi.registerTool({

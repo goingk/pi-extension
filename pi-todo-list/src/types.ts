@@ -115,6 +115,7 @@ export interface UpdateInput {
 }
 
 export interface ChangeResult {
+  selfRef?: string
   title?: string
   goal?: string
   parentId?: string | null

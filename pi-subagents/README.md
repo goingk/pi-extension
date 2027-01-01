@@ -83,10 +83,12 @@ instructions:
 | --- | --- |
 | `list_agents` | 无参数查看角色简介、工具范围、模型与思考等级配置、并发上限、配置错误和当前分支各任务的最新轮次摘要。传 `id` 和可选 `run` 查询完整报告 |
 | `spawn_agent` | `role, task, refs?` 异步派发，立即返回 ID 与轮次 |
-| `send_message` | `id, message` 追加要求。入队不代表已处理 |
+| `followup_agent` | `id, message` 给排队中、运行中的任务补充指令，或沿用已完成任务的历史开启下一轮。入队不代表已处理 |
 | `wait_agent` | `ids, mode?, timeout?` 等待当前轮次，默认 any，可选 all，超时单位为毫秒 |
 | `stop_agent` | `id` 请求停止 |
-| `resume_agent` | `id, message?` 显式续接 |
+| `resume_agent` | `id, message?` 仅用于已停止、暂停、中断、受阻或失败的任务。先核实阻塞原因和已有操作 |
+
+每次请求根据当前分支判断是否存在可恢复任务。没有时隐藏 `resume_agent`，即使另有可恢复任务，也拒绝恢复运行中或已完成的任务。`spawn_agent` 的 `role` 参数提供有效角色枚举和简介，角色文件更新后下一次模型请求重新读取。实际派发仍会重新校验。旧版 `send_message` 已移除，请将按名称配置的授权改为 `followup_agent`。
 
 插件可独立使用。工具定义和发给模型的固定消息使用英文，终端用中文显示调用、结果和错误。角色说明、任务、补充指令和报告保留原文。安装规划插件后，`/plan settings` 可显示工具的中文简介。工具能否调用以当前授权为准。
 
@@ -103,7 +105,7 @@ spawn_agent({role: "Explorer", task: "定位搜索后排序失效的原因", ref
 spawn_agent({role: "Executor", task: "补充排序回归测试", refs: [refW1]})
 ```
 
-可传入一个或多个工作项引用，例如 `todo_get({id})` 返回的 `item.selfRef`。Markdown 方案不生成工作项引用。插件按当前分支展开嵌套引用并去重，在出队、恢复和切换分支后重新校验。提交时引用无效会报错，启动时校验失败或运行期间引用被移除会使任务进入 `blocked`，请核实原因后显式恢复。来源停用时仍可使用可校验的已发布索引，`offlineRefs` 列出离线来源的引用。
+可传入一个或多个工作项引用，例如 `todo_create` 返回的 `applied[].selfRef` 或 `todo_get({id})` 返回的 `item.selfRef`。Markdown 方案不生成工作项引用。插件按当前分支展开嵌套引用并去重，在出队、恢复和切换分支后重新校验。提交时引用无效会报错，启动时校验失败或运行期间引用被移除会使任务进入 `blocked`，请核实原因后显式恢复。来源停用时仍可使用可校验的已发布索引，`offlineRefs` 列出离线来源的引用。
 
 子会话只接收摘要、全局要求、版本和详情索引。按分类条数及 `ranges` 中的 `offset`、`limit` 用 `read` 读取 `path` 指向的所需行。没有读取权限时应向主智能体说明限制。关联不会增加工具权限。
 

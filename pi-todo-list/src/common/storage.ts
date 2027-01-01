@@ -224,8 +224,9 @@ function render(d: Document, section?: Section, english = false) {
 }
 // A raw file may be opened without the task index. Keep the header outside
 // all sections, so section reads and legacy work-reference ranges are unchanged.
-const notice = '<!-- Read-only todo snapshot. Use todo_get for the current version and todo_edit for edits. Move items with move_detail to preserve their IDs. -->'
+const notice = '<!-- Read-only todo snapshot. Use todo_get for the current version and todo_edit for edits. Replace only changed sections. -->'
 const legacyNotices = [
+  '<!-- Read-only todo snapshot. Use todo_get for the current version and todo_edit for edits. Move items with move_detail to preserve their IDs. -->',
   '<!-- Read-only todo snapshot. Use todo_read for the current version and todo_update for edits. Move items with move_detail to preserve their IDs. -->',
   '<!-- Read-only todo snapshot. Use todo_get for the current version and todo_update for edits. Move items with move_detail to preserve their IDs. -->',
 ]
@@ -332,6 +333,43 @@ export function makeDetail(
   }
   return commit(ctx, d, old)
 }
+// Only submitted sections participate. Match unchanged lines before edits so
+// reordering and moving lines cannot steal IDs from unchanged or omitted items.
+export function replaceSections(
+  ctx: Ctx, old: DetailIndex | undefined, input: Partial<Record<Section, string[]>>,
+  reserved: Set<string>, allowStaged: boolean,
+): DetailIndex | undefined {
+  const doc = old ? readDocument(ctx, old, allowStaged) : empty()
+  for (const item of all(doc)) reserved.add(item.id)
+  const keys = sections.filter(k => input[k] !== undefined)
+  const pending = keys.flatMap(k => input[k]!.map((value, index) => ({
+    k, index, text: plain(value, 32000), item: undefined as Item | undefined,
+  })))
+  if (pending.length > 300) throw Error('Task details exceed 300 items or 256 KiB')
+  if (!old && !pending.length) return
+  const available = new Set(keys.flatMap(k => doc[k]))
+  for (const sameSection of [true, false]) {
+    for (const row of pending) {
+      if (row.item) continue
+      const match = (sameSection ? doc[row.k] : [...available])
+        .find(item => available.has(item) && item.text === row.text)
+      if (match) {
+        row.item = match
+        available.delete(match)
+      }
+    }
+  }
+  for (const row of pending) {
+    if (row.item) continue
+    const previous = doc[row.k][row.index]
+    // New text must not inherit a legacy source label.
+    const id = previous && available.delete(previous) ? previous.id : undefined
+    row.item = resolveItem(reserved, row.k, row.text, {}, id)
+  }
+  for (const k of keys) doc[k] = pending.filter(row => row.k === k).map(row => row.item!)
+  return commit(ctx, doc, old)
+}
+
 export function patchDetail(
   ctx: Ctx,
   old: DetailIndex | undefined,

@@ -111,6 +111,28 @@ export default function subagents(pi: ExtensionAPI) {
     })
     event.reply(Object.fromEntries(entries))
   })
+  // Project only existing declarations. Do not enable tools excluded by the host or Plan.
+  // Recompute on each model request, including continuations after a subtask fails.
+  pi.on('context_with_system', ({ messages }) => {
+    if (!manager) return
+    const showResume = manager.hasRecoverable()
+    const roles = manager.roleChoices()
+    const role = roles.length ? Type.Enum(roles.map(r => r.name), {
+      description: roles.map(r => r.name + ': ' + r.description).join('\n'),
+    }) : undefined
+    return { messages: messages.map(m => {
+      if (m.role !== 'system' || (!m.toolsAdded && !m.toolsRemoved)) return m
+      const { toolsAdded, toolsRemoved, ...rest } = m
+      const keep = (t: { name: string }) => showResume || t.name !== 'resume_agent'
+      const added = toolsAdded?.filter(keep).map(t => {
+        if (t.name !== 'spawn_agent' || !role || !('properties' in t.parameters) ||
+            !t.parameters.properties || typeof t.parameters.properties !== 'object') return t
+        return { ...t, parameters: { ...t.parameters, properties: { ...t.parameters.properties, role } } }
+      })
+      const removed = toolsRemoved?.filter(keep)
+      return { ...rest, ...(added?.length && { toolsAdded: added }), ...(removed?.length && { toolsRemoved: removed }) }
+    }) }
+  })
   pi.registerMessageRenderer?.('pi-subagents/result', renderReport)
   register({
     name: 'spawn_agent',
@@ -142,10 +164,10 @@ export default function subagents(pi: ExtensionAPI) {
     },
   })
   register({
-    name: 'send_message',
+    name: 'followup_agent',
     label: '补充子任务',
     description:
-      'Message a queued or running task, or start a new run after completion. Queued does not mean processed.',
+      'Add instructions to a queued or running task, or continue a completed task with its history. Queued does not mean processed.',
     parameters: Type.Object({ id, message }, strict),
     async execute(_, p) {
       return output(await get().send(p.id, p.message))
@@ -181,7 +203,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'resume_agent',
     label: '恢复子任务',
     description:
-      'Check blockers first. Resume with history and a reloaded role. Active runs continue.',
+      'Recover a stopped, paused, interrupted, blocked or failed task only. Check blockers and prior effects first.',
     parameters: Type.Object({ id, message: Type.Optional(message) }, strict),
     async execute(_, p) {
       return output(await get().resume(p.id, p.message))

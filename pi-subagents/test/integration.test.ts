@@ -172,7 +172,7 @@ test('Pi SDK 派发、等待、同一 ID 续接和切换会话后自动恢复', 
     },
     (ctx) => {
       reports.push(latest(ctx).results[0].result)
-      return tool('send_message', { id, message: '追加边界检查' })
+      return tool('followup_agent', { id, message: '追加边界检查' })
     },
     (ctx) => {
       assert.equal(latest(ctx).run, 2)
@@ -207,7 +207,7 @@ test('Pi SDK 派发、等待、同一 ID 续接和切换会话后自动恢复', 
       return reply('恢复后报告')
     },
   ])
-  assert.equal((await execute('send_message', { id, message: '继续检查未完成部分' })).run, 3)
+  assert.equal((await execute('followup_agent', { id, message: '继续检查未完成部分' })).run, 3)
   await t.waitFor(() => assert.ok(started), { timeout: 5000 })
   assert.equal((await runtime.newSession()).cancelled, false)
   assert.ok(aborted)
@@ -245,7 +245,7 @@ for (const mode of ['rpc', 'print'] as const) {
       },
       (ctx) => {
         assert.match(JSON.stringify(ctx.messages.at(-1)), /第一次完成/)
-        return tool('send_message', { id, message: '继续检查边界' })
+        return tool('followup_agent', { id, message: '继续检查边界' })
       },
       (ctx) => {
         assert.equal(latest(ctx).run, 2)
@@ -283,7 +283,7 @@ for (const trigger of ['主界面 Esc', '单独 abort', '面板 Esc'] as const) 
       const { getKeybindings } = await import('@earendil-works/pi-tui')
       let key: Parameters<ExtensionUIContext['onTerminalInput']>[0] | undefined
       let panel: Component | undefined
-      const { runtime, execute, planner, worker, tool, reply, errors } = await fixture(t, 'tui', {
+      const { runtime, execute, planner, worker, tool, reply, errors, getCurrentTools } = await fixture(t, 'tui', {
         onTerminalInput(listener) {
           key = listener
           return () => {
@@ -354,9 +354,18 @@ for (const trigger of ['主界面 Esc', '单独 abort', '面板 Esc'] as const) 
       if (trigger === '主界面 Esc') {
         assert.equal(result?.state, 'stopped', JSON.stringify(result))
         assert.ok(childAborted)
-        await assert.rejects(execute('send_message', { id, message: '不要自动唤醒' }), /Message rejected in state stopped/)
+        await assert.rejects(execute('followup_agent', { id, message: '不要自动唤醒' }), /Message rejected in state stopped/)
+        const visible: boolean[] = []
+        const probe = (ctx: TranscriptContext) => {
+          visible.push(getCurrentTools(ctx.messages).some(t => t.name === 'resume_agent'))
+          return reply('checked')
+        }
+        planner.setResponses([probe, probe])
+        await session.prompt('check stopped')
         await execute('resume_agent', { id })
         assert.equal((await wait()).result, '显式恢复完成')
+        await session.prompt('check recovered')
+        assert.deepEqual(visible, [true, false])
       } else {
         assert.equal(result?.result, '独立完成', JSON.stringify(result))
         assert.equal(childAborted, false)
@@ -404,9 +413,9 @@ test('真实共享目录中的五步委派和可选规划模式集成', { timeou
   assert.equal(readFileSync(file, 'utf8'), 'export const n=1')
   const reviewer = await execute('spawn_agent', { role: 'Reviewer', task: 'review' })
   await report(reviewer.id, 'add test')
-  await execute('send_message', { id: executor.id, message: 'add test' })
+  await execute('followup_agent', { id: executor.id, message: 'add test' })
   await report(executor.id, 'test added')
-  await execute('send_message', { id: reviewer.id, message: 're-check' })
+  await execute('followup_agent', { id: reviewer.id, message: 're-check' })
   await report(reviewer.id, 'approved')
   assert.match(readFileSync(join(cwd, 'test.js'), 'utf8'), /n!==1/)
   if (!process.env.PI_PLAN_MODE_PATH) return
@@ -475,7 +484,11 @@ test('Pi SDK 工作引用错误与交接保持英文，终端标签和嵌套错�
   planner.setResponses([
     ctx => {
       const declared = getCurrentTools(ctx.messages)
-      assert.equal(declared.length, 6)
+      assert.equal(declared.length, 5)
+      assert.ok(!declared.some(t => t.name === 'resume_agent' || t.name === 'send_message'))
+      const role = (declared.find(t => t.name === 'spawn_agent')!.parameters as any).properties.role
+      assert.ok(role.enum.includes('Explorer'))
+      assert.match(role.description, /Explorer: Test/)
       assert.doesNotMatch(JSON.stringify(declared), /[\p{Script=Han}]/u)
       return spawn('missing')
     },

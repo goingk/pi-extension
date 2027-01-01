@@ -108,8 +108,8 @@ test('approval, launch and revision leave the active manual list alone', async (
   assert.equal(a.plan().status, 'running')
   assert.deepEqual(await read(a), before)
   await a.command('plan', 'revise')
-  await a.tool('plan_edit', {
-    status: 'ready', baseDraft: a.plan().draftId, oldText: '并发10', newText: '并发5',
+  await a.tool('plan_write', {
+    status: 'ready', baseDraft: a.plan().draftId, body: a.plan().body.replace('并发10', '并发5'),
   })
   await a.command('plan', 'approve')
   assert.equal(a.plan().body, sample.body.replace('并发10', '并发5'))
@@ -334,7 +334,7 @@ test('source changes warn without blocking completion, invalid operations still 
   assert.equal(third.changed, true)
   assert.match((await read(a, { id: 'B', ref: two, section: 'suggestions' })).workText, /优先复用/)
   assert.match((await read(a, { id: 'B', ref: three, section: 'acceptance' })).workText, /移动端补充验收/)
-  const edits = [{ op: 'add_detail', id: 'A', section: 'acceptance', text: '本批条件' }]
+  const edits = [{ op: 'patch', id: 'A', detail: { acceptance: ['原始条件', '本批条件'] } }]
   const dir = storeDir(a.sm.getSessionId())
   const filesBefore = readdirSync(dir).sort()
   await assert.rejects(edit(a, edits, version - 1), /Stale version/)

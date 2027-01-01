@@ -38,13 +38,14 @@ for (let mask = 0; mask < 2 ** plugins.length; mask++) {
       for (const [name, on] of Object.entries({
         plan_submit: false,
         plan_write: plan,
-        plan_edit: plan,
+        plan_edit: false,
         plan_read: plan,
         ask_user_question: ask,
         spawn_agent: agents,
         list_agents: agents,
         wait_agent: agents,
-        send_message: agents,
+        followup_agent: agents,
+        send_message: false,
         stop_agent: agents,
         resume_agent: agents,
       }))

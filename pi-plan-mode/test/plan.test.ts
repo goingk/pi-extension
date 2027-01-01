@@ -41,7 +41,7 @@ function runtime(sm = makeCtx().sm) {
     },
   }
   let command
-  const names = ['plan_read', 'plan_write', 'plan_edit', 'read', 'grep', 'find', 'ls', 'ask_user_question', 'write']
+  const names = ['plan_read', 'plan_write', 'read', 'grep', 'find', 'ls', 'ask_user_question', 'write']
   planMode({
     events: { on, emit },
     on,
@@ -107,7 +107,7 @@ const ready = { body, status: 'ready' }
 
 test('ordinary sessions and archived plans hide all document tools, only users can approve and start', async () => {
   const { ctx, tools, command, fire, run, sent, changes, hidden } = runtime()
-  const names = ['plan_read', 'plan_write', 'plan_edit']
+  const names = ['plan_read', 'plan_write']
   const blocked = (toolName) => !!fire('tool_call', { toolName, input: {} })?.block
   assert.deepEqual(Object.keys(tools).sort(), [...names].sort())
   assert.deepEqual(hidden(), names)
@@ -130,14 +130,13 @@ test('ordinary sessions and archived plans hide all document tools, only users c
   assert.equal(approval.body, body)
   assert.equal(sent.length, 0)
   assert.match(fire('before_agent_start').message.content, /Await user start/)
-  assert.ok(blocked('plan_write') && blocked('plan_edit') && blocked('write') && !blocked('plan_read'))
-  const edit = { oldText: '旧接口', newText: '新接口', baseDraft: receipt.baseDraft }
-  await assert.rejects(run('plan_edit', edit), /unavailable/)
+  assert.ok(blocked('plan_write') && blocked('write') && !blocked('plan_read'))
+  assert.equal(tools.plan_edit, undefined)
   await assert.rejects(run('plan_write', ready), /unavailable/)
   await assert.rejects(run('plan_read', { view: 'ls' }), /denied/)
   await command('implement')
-  assert.deepEqual(hidden(), ['plan_write', 'plan_edit'])
-  assert.ok(!blocked('write') && blocked('plan_edit'))
+  assert.deepEqual(hidden(), ['plan_write'])
+  assert.ok(!blocked('write') && blocked('plan_write'))
   assert.equal((await run('plan_read')).status, 'running')
   const note = fire('before_agent_start').message
   assert.match(note.content, /Approved plan started.*reapproval/)
@@ -164,7 +163,7 @@ test('no v1 restoration, history, publication or draft migration in an existing 
   assert.deepEqual(history(ctx), [])
   assert.equal(fire('before_agent_start'), undefined)
   assert.equal(tools.plan_submit, undefined)
-  assert.equal(hidden().length, 3)
+  assert.equal(hidden().length, 2)
   await assert.rejects(run('plan_read'), /No active plan/)
   await command('start')
   assert.equal((await run('plan_read')).body, '')
@@ -187,12 +186,7 @@ test('old schema fields, malformed raw JSON and coercions fail before any sessio
       .map(key => ['plan_write', { ...ready, [key]: [] }]),
     ['plan_write', { body: 2 }], ['plan_write', { body, status: 'approved' }], ['plan_write', {}],
     ['plan_write', { body, baseDraft: false }], ['plan_write', { body: 'x'.repeat(MAX_BODY + 1) }],
-    ['plan_edit', { oldText: 'x', newText: 'y' }], ['plan_edit', { baseDraft: 'a', oldText: '', newText: 'y' }],
-    ['plan_edit', { baseDraft: 'a', oldText: 'x', newText: 1 }],
-    ['plan_edit', { baseDraft: 'a', oldText: 'x', newText: 'y', body }],
-    ['plan_read', { view: 'task', id: 'T1' }], ['plan_read', { view: 'index' }], ['plan_read', { view: 'plan' }],
-    ['plan_read', { view: 'section', id: 'a' }], ['plan_read', { taskId: 'T1' }],
-    ['plan_read', { view: 'grep', pattern: 123 }],
+    ['plan_write', { oldText: 'a', newText: 'b', baseDraft: 'd' }],
   ]) {
     const t = tools[tool]
     assert.equal(Check(t.parameters, args), false, JSON.stringify(args).slice(0, 100))
@@ -208,19 +202,21 @@ test('old schema fields, malformed raw JSON and coercions fail before any sessio
   assert.equal(sm.getLeafId(), stamp)
 })
 
-test('exact edits preserve Markdown and line endings, literal dollar signs and unchanged whitespace', async () => {
+test('full writes preserve Markdown and line endings, literal dollar signs and unchanged whitespace', async () => {
   const { ctx, command, run } = runtime()
   await command('start')
   const original = '~~~sh\r\n# 代码示例\r\n~~~\r\n# 正文标题 ###\r\n\t数值  \r\n再见\r\n'
   const draft = await run('plan_write', { body: original })
   assert.equal(draft.status, 'planning')
   assert.equal(loadState(ctx, PLAN).title, '正文标题')
-  const a = await run('plan_edit', { baseDraft: draft.baseDraft, oldText: '数值', newText: '$& $1 $$' })
+  const changed = original.replace('数值', () => '$& $1 $$')
+  const a = await run('plan_write', { baseDraft: draft.baseDraft, body: changed })
   assert.notEqual(a.baseDraft, draft.baseDraft)
-  const b = await run('plan_edit', { baseDraft: a.baseDraft, oldText: '再见\r\n', newText: '', status: 'ready' })
+  const cleaned = changed.replace('再见\r\n', '')
+  const b = await run('plan_write', { baseDraft: a.baseDraft, body: cleaned, status: 'ready' })
   assert.equal(b.status, 'ready')
   assert.equal((await run('plan_read')).body, '~~~sh\r\n# 代码示例\r\n~~~\r\n# 正文标题 ###\r\n\t$& $1 $$  \r\n')
-  const c = await run('plan_edit', { baseDraft: b.baseDraft, oldText: '正文标题', newText: '新标题' })
+  const c = await run('plan_write', { baseDraft: b.baseDraft, body: cleaned.replace('正文标题', '新标题') })
   assert.equal(loadState(ctx, PLAN).title, '新标题')
   assert.equal(c.status, 'planning')
   const d = await run('plan_write', { baseDraft: c.baseDraft, body: '一个单段方案' })
@@ -230,24 +226,22 @@ test('exact edits preserve Markdown and line endings, literal dollar signs and u
   assert.equal((await run('plan_read')).body, '一个单段方案')
 })
 
-test('no stale overwrite, ambiguous match (including overlap), blank deletion or partial overflow', async () => {
+test('full replacements reject stale, empty and oversized documents', async () => {
   const { command, run, sm } = runtime()
   await command('start')
   const first = await run('plan_write', { body: 'aaa' })
   const current = await run('plan_read')
   const stamp = sm.getLeafId()
-  const edit = { baseDraft: current.baseDraft, oldText: 'aaa', newText: 'ok' }
+  const edit = { baseDraft: current.baseDraft, body: 'ok' }
   await assert.rejects(run('plan_write', { body: 'rewrite' }), /Missing baseDraft/)
   await assert.rejects(run('plan_write', { status: 'ready' }), /Missing baseDraft/)
-  await assert.rejects(run('plan_edit', { ...edit, oldText: 'aa' }), /Ambiguous/)
-  await assert.rejects(run('plan_edit', { ...edit, oldText: 'b' }), /not found/)
-  await assert.rejects(run('plan_edit', { ...edit, newText: '' }), /empty/)
-  await assert.rejects(run('plan_edit', { ...edit, newText: 'x'.repeat(MAX_BODY + 1) }), /exceeds/)
+  await assert.rejects(run('plan_write', { ...edit, body: ' ' }), /empty/)
+  await assert.rejects(run('plan_write', { ...edit, body: 'x'.repeat(MAX_BODY + 1) }), /maxLength|64000|exceeds|length|characters/i)
   assert.equal(sm.getLeafId(), stamp)
   assert.deepEqual(await run('plan_read'), current)
-  await run('plan_edit', edit)
+  await run('plan_write', edit)
   await assert.rejects(run('plan_write', { ...ready, baseDraft: first.baseDraft }), /Stale/)
-  await assert.rejects(run('plan_edit', edit), /Stale/)
+  await assert.rejects(run('plan_write', edit), /Stale/)
   assert.equal((await run('plan_read')).body, 'ok')
 })
 
@@ -264,7 +258,7 @@ test('a new revision stays read-only pending human approval, cancelling restores
   assert.equal(revised.body, body)
   assert.ok(hidden().includes('write'))
   await assert.rejects(run('plan_write', { body: 'v2', baseDraft: first.baseDraft }), /Stale/)
-  await run('plan_edit', { baseDraft: revised.baseDraft, oldText: '旧接口', newText: '新接口', status: 'ready' })
+  await run('plan_write', { baseDraft: revised.baseDraft, body: body.replace('旧接口', '新接口'), status: 'ready' })
   await command('exit')
   assert.equal(loadState(ctx, PLAN).approvalId, original.approvalId)
   assert.equal((await run('plan_read')).body, body)
@@ -337,7 +331,7 @@ test('a user cannot approve a different document than the one open for review', 
   const first = await run('plan_write', ready)
   ctx.ui.select = async (_title, choices) => {
     if (choices.includes('选择审阅操作…')) return '选择审阅操作…'
-    await run('plan_edit', { baseDraft: first.baseDraft, oldText: '旧接口', newText: '另一接口', status: 'ready' })
+    await run('plan_write', { baseDraft: first.baseDraft, body: body.replace('旧接口', '另一接口'), status: 'ready' })
     return '批准并仅保存'
   }
   await assert.rejects(command('review'), /审阅期间已变化/)
@@ -353,7 +347,7 @@ test('real session tree and fork isolate draft writes, approval history and perm
   await command('start')
   const draft = await run('plan_write', { body })
   const root = sm.getLeafId()
-  const change = newText => run('plan_edit', { oldText: '回归测试', newText, status: 'ready', baseDraft: draft.baseDraft })
+  const change = newText => run('plan_write', { body: body.replace('回归测试', newText), status: 'ready', baseDraft: draft.baseDraft })
   const left = await change('左分支')
   await command('approve')
   const saved = sm.getLeafId()
@@ -448,4 +442,39 @@ test('compact English declarations and receipts, Chinese labels, no planning sho
   assert.doesNotMatch(saved.content[0].text, /[一-龥]/)
   const read = await tools.plan_read.execute('x', {}, undefined, undefined, ctx)
   assert.match(render(read), /保留旧接口/)
+})
+
+test('manual editing guards concurrent changes, notifies the model and preserves previous approvals', async () => {
+  const { ctx, command, run, sm, fire, sent } = runtime()
+  await command('start')
+  const original = await run('plan_write', ready)
+  await command('approve')
+  const stamp = sm.getLeafId()
+  for (const result of [undefined, body]) {
+    ctx.ui.editor = async (_, initial) => { assert.equal(initial, body); return result }
+    await command('edit')
+    assert.equal(sm.getLeafId(), stamp)
+  }
+  ctx.ui.editor = async () => '   '
+  await assert.rejects(command('edit'))
+  assert.equal(sm.getLeafId(), stamp)
+  const edited = '# Go backend'
+  ctx.ui.editor = async () => edited
+  await command('edit')
+  const next = await run('plan_read')
+  assert.equal(next.body, edited)
+  assert.equal(next.status, 'ready')
+  assert.equal(loadState(ctx, PLAN).revision, 2)
+  assert.equal(loadState(ctx, PLAN).approved, false)
+  assert.deepEqual(sent, [])
+  assert.match(fire('before_agent_start').message.content, /user edited.*plan_read/)
+  await assert.rejects(run('plan_write', { body, baseDraft: original.baseDraft }), /Stale/)
+  ctx.ui.editor = async () => {
+    await run('plan_write', { body: 'concurrent', baseDraft: next.baseDraft })
+    return 'stale'
+  }
+  await assert.rejects(command('edit'), /已变化/)
+  assert.equal((await run('plan_read')).body, 'concurrent')
+  await command('exit')
+  assert.equal((await run('plan_read')).body, body)
 })

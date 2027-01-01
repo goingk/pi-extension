@@ -6,6 +6,7 @@ import {
   detailPath,
   makeDetail,
   patchDetail,
+  replaceSections,
   plain,
   readModelDetail,
   readDocument,
@@ -689,7 +690,7 @@ export function applyChanges(
   if (version !== undefined) {
     if (!Number.isSafeInteger(version)) throw Error('Invalid version')
     if (version !== state.version) {
-      if (policy === 'strict') throw new StaleVersion(state.version)
+      if (policy === 'strict' || changes.some(c => c?.op === 'update' && c.detail !== undefined)) throw new StaleVersion(state.version)
       requireUnchangedTargets(ctx, state, version, changes)
     }
   } else if (changes.some(c => c && VERSIONED_OPS.has(String(c.op)))) {
@@ -769,8 +770,8 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
     position.index = index
     if (!change || typeof change !== 'object' || typeof change.op !== 'string') throw Error('Invalid change')
     const op = operation(change)
-    if (change.detail !== undefined && op !== 'add')
-      throw Error('detail is only allowed on add. Use detailPatch for updates')
+    if (change.detail !== undefined && (op !== 'add' && op !== 'update' || change.detailPatch !== undefined))
+      throw Error('Invalid detail object')
     if (change.detailPatch !== undefined && op !== 'update')
       throw Error('detailPatch requires update')
     if (change.refs !== undefined && op !== 'add' && op !== 'update') throw Error('refs require add or update')
@@ -904,13 +905,18 @@ function prepareChanges(ctx: TodoCtx, state: TodoState, input: UpdateInput, posi
         }
       }
       const detailItemIds: string[] = []
-      if (change.detailPatch !== undefined) {
-        validatePatches(change.detailPatch)
+      if (change.detail !== undefined || change.detailPatch !== undefined) {
+        if (change.detail !== undefined) {
+          validateInitialDetail(change.detail)
+          if (!Object.keys(change.detail).length) throw Error('Invalid detail object')
+        } else validatePatches(change.detailPatch!)
         const key = taskRef(list, task)
         const reserved = detailIds.get(key) ?? new Set<string>()
-        const next = patchDetail(ctx, task.detail, change.detailPatch, {}, reserved, detailIds.has(key), detailItemIds)
+        const next = change.detail !== undefined
+          ? replaceSections(ctx, task.detail, change.detail, reserved, detailIds.has(key))
+          : patchDetail(ctx, task.detail, change.detailPatch!, {}, reserved, detailIds.has(key), detailItemIds)
         detailIds.set(key, reserved)
-        if (next.hash !== task.detail?.hash) {
+        if (next && next.hash !== task.detail?.hash) {
           task.detail = next
           touched = true
         }

@@ -239,7 +239,7 @@ test('real Pi filters tools and skills for planning without changing the normal 
   assert.doesNotMatch(JSON.stringify(requests[1].context.messages), /skill-body-deploy/)
   assert.ok(names().includes('spawn_agent') && names().includes('ask_user_question'))
   assert.ok(['list_agents', 'wait_agent'].every((n) => names().includes(n)))
-  assert.ok(['write', 'send_message', 'stop_agent', 'resume_agent'].every((n) => !names().includes(n)))
+  assert.ok(['write', 'followup_agent', 'stop_agent', 'resume_agent'].every((n) => !names().includes(n)))
   assert.deepEqual(session.getActiveToolNames(), original)
   writeFileSync(file, JSON.stringify({ tools: { ask_user_question: false }, skills: { design: false } }))
   await session.prompt('next')
@@ -250,7 +250,7 @@ test('real Pi filters tools and skills for planning without changing the normal 
   await session.prompt('/plan exit')
   await session.prompt('/skill:deploy allowed')
   assert.match(JSON.stringify(requests.at(-1).context.messages), /skill-body-deploy/)
-  assert.deepEqual(names().sort(), original.filter((n) => !['plan_edit', 'plan_read', 'plan_write'].includes(n)).sort())
+  assert.deepEqual(names().sort(), original.filter((n) => !['plan_read', 'plan_write', 'resume_agent'].includes(n)).sort())
   assert.match(catalog(), /design-description/)
   assert.deepEqual(errors, [])
 })
@@ -414,13 +414,12 @@ test('Pi enforces separate Todo grants, strict arguments and atomic edits during
   assert.equal(unchanged.version, reopened.version)
   assert.equal(unchanged.item.title, '搜索过滤')
   assert.equal(unchanged.item.status, 'pending')
-  const item = { id: 'A', section: 'acceptance', itemId: 'A1' }
   const edits = [
     patch,
-    { op: 'add_detail', id: 'A', section: 'acceptance', text: '本地测试' },
-    { op: 'replace_detail', ...item, text: '离线测试' },
-    { op: 'move_detail', ...item, to: 'constraints' },
-    { op: 'remove_detail', ...item, section: 'constraints' },
+    { op: 'patch', id: 'A', detail: { acceptance: ['本地测试'] } },
+    { op: 'patch', id: 'A', detail: { acceptance: ['离线测试'] } },
+    { op: 'patch', id: 'A', detail: { acceptance: [], constraints: ['离线测试'] } },
+    { op: 'patch', id: 'A', detail: { constraints: [] } },
     { op: 'remove', id: 'B' },
   ]
   const [saved] = await turn('todo_edit', [['todo_edit', edit(...edits)]])
@@ -476,7 +475,7 @@ test('Todo conflict replies respect current grants and nested read denials witho
   const saved = await call('todo_status', replace, [])
   await session.prompt('/plan start')
   const staleEdit = { version, changes: [
-    { op: 'replace_detail', id: 'A', section: 'acceptance', itemId: 'A1', text: '覆盖' },
+    { id: 'A', detail: { acceptance: ['覆盖'] } },
   ] }
   const staleStatus = { ...replace, version, evidence: '覆盖' }
   for (const [name, args, match] of [['todo_edit', staleEdit, /验收内容/], ['todo_status', staleStatus, /原有结果/]]) {
@@ -507,6 +506,43 @@ test('Todo conflict replies respect current grants and nested read denials witho
   assert.match(current.content[0].text, /原有结果/)
   assert.match(current.content[0].text, /验收内容/)
   assert.deepEqual(errors, [])
+})
+
+test('Todo creation hands off authorized references without a model lookup and respects hidden and denied reads', async t => {
+  for (const policy of ['allowed', 'denied', 'hidden']) {
+    const calls = []
+    const guard = pi => pi.on('tool_call', event => {
+      if (event.toolName === 'todo_get') {
+        calls.push(event.input.id)
+        if (policy === 'denied') return { block: true, reason: 'denied' }
+      }
+    })
+    const { runtime, requests, errors } = await createFixture(
+      [todo, subagents, guard], (_, i) => !i ? tool('todo_create', {
+        tasks: [{ id: 'K', title: 'Check' }, { id: 'L', title: 'Test' }],
+      }) : answer, [], [], undefined, policy === 'hidden' ? ['todo_get'] : [],
+    )
+    const session = runtime.session
+    try {
+      await session.prompt('create tasks')
+      const result = session.messages.find(m => m.role === 'toolResult' && m.toolName === 'todo_create')
+      assert.ok(result && !result.isError)
+      const receipt = JSON.parse(result.content[0].text)
+      assert.equal(requests.length, 2)
+      assert.equal(receipt.applied.length, 2)
+      assert.deepEqual(calls, policy === 'hidden' ? [] : ['K', 'L'])
+      for (const row of receipt.applied) {
+        if (policy === 'allowed') {
+          assert.match(row.selfRef, /^work:/)
+          assert.equal(resolveWork(session, row.selfRef).id, row.id)
+        } else assert.ok(!('selfRef' in row))
+      }
+      assert.deepEqual(errors, [])
+    } finally {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })
+      session.dispose()
+    }
+  }
 })
 
 test('native child gets only the work index and opts in to a section read', { timeout: 25000 }, async (t) => {
@@ -621,8 +657,8 @@ test('Pi validates Markdown tools, guards drafts and rejects structured submissi
     tool('plan_write', { body: '缺少版本' }),
     tool('plan_read', { view: 'task', taskId: 'E1' }),
     tool('plan_edit', { ...edit, oldText: 'CSV' }),
-    tool('plan_edit', edit),
-    tool('plan_edit', { ...edit, oldText: '检查 CSV' }),
+    tool('plan_write', { baseDraft: edit.baseDraft, body: body.replace(edit.oldText, edit.newText) }),
+    tool('plan_write', edit),
     tool('plan_write', { body: '旧版本', baseDraft: draft.baseDraft }),
     tool('plan_read', {}),
   )
@@ -662,7 +698,7 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   }
   await ask([], true)
   await session.prompt('/plan start')
-  const draft = await ask(['plan_edit', 'plan_read', 'plan_write'], false)
+  const draft = await ask(['plan_read', 'plan_write'], false)
   const note = 'Planning only.'
   assert.equal(JSON.stringify(draft).split(note).length, 2)
   const planningLeaf = sm.getLeafId()
@@ -688,7 +724,7 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   assert.equal(JSON.stringify(running).split(started).length, 2)
 
   await session.prompt('/plan revise')
-  await ask(['plan_edit', 'plan_read', 'plan_write'], false)
+  await ask(['plan_read', 'plan_write'], false)
   const revision = session.agent.state.tools.find((t) => t.name === 'plan_write')
   await revision.execute('revision', { status: 'ready', body: '# 修订版目标', baseDraft: currentPlan(session).draftId })
   const beforeSave = requests.length
@@ -724,7 +760,7 @@ test('actual Pi declarations track approval, implementation, archive and tree re
   sm.branch(planningLeaf)
   await session.extensionRunner.emit({ type: 'session_tree', oldLeafId, newLeafId: planningLeaf })
   assert.equal(currentPlan(session).status, 'planning')
-  const restored = JSON.stringify(await ask(['plan_edit', 'plan_read', 'plan_write'], false))
+  const restored = JSON.stringify(await ask(['plan_read', 'plan_write'], false))
   assert.equal(restored.split(note).length, 2)
   assert.doesNotMatch(restored, /Approved and saved|Start approved plan|Planning ended/)
   assert.deepEqual(errors, [])
@@ -814,16 +850,16 @@ test('planning still restricts calls and declarations when the host excludes pla
   assert.equal(existsSync(path), false)
   assert.deepEqual(errors, [])
   const names = getCurrentTools(requests[0].context.messages).map((tool) => tool.name)
-  assert.ok(names.includes('plan_write') && names.includes('plan_edit') && names.includes('read'))
-  assert.deepEqual(names.filter((name) => !['plan_edit', 'plan_write', 'read', 'grep', 'ls', 'find'].includes(name)), [])
+  assert.ok(names.includes('plan_write') && !names.includes('plan_edit') && names.includes('read'))
+  assert.deepEqual(names.filter((name) => !['plan_write', 'read', 'grep', 'ls', 'find'].includes(name)), [])
 })
 
 test('default SDK prompt has only native snippets and rules with ordinary, partial and planning tools', async (t) => {
   const config = join(home, 'pi-plan-mode.json')
   const plugins = [planMode, todo, questionnaire, subagents]
   const extensionNames = [
-    'plan_edit', 'plan_read', 'plan_write', 'todo_create', 'todo_list', 'todo_get', 'todo_status', 'todo_edit', 'ask_user_question',
-    'spawn_agent', 'list_agents', 'wait_agent', 'send_message', 'stop_agent', 'resume_agent',
+    'plan_read', 'plan_write', 'todo_create', 'todo_list', 'todo_get', 'todo_status', 'todo_edit', 'ask_user_question',
+    'spawn_agent', 'list_agents', 'wait_agent', 'followup_agent', 'stop_agent',
   ]
   const ordinary = extensionNames.filter((name) => !name.startsWith('plan_'))
   async function open(factories, excluded = []) {
@@ -875,8 +911,8 @@ test('default SDK prompt has only native snippets and rules with ordinary, parti
   const partial = await open(plugins, excluded)
   await compare(partial, ordinary.filter((name) => !excluded.includes(name)))
   await full.session.prompt('/plan start')
-  await compare(full, ['plan_edit', 'plan_read', 'plan_write'])
-  const readOnly = await open(plugins, ['plan_edit', 'plan_write'])
+  await compare(full, ['plan_read', 'plan_write'])
+  const readOnly = await open(plugins, ['plan_write'])
   await readOnly.session.prompt('/plan start')
   await compare(readOnly, ['plan_read'])
   writeFileSync(config, JSON.stringify({ tools: {
@@ -884,7 +920,7 @@ test('default SDK prompt has only native snippets and rules with ordinary, parti
   } }))
   t.after(() => unlinkSync(config))
   await partial.session.prompt('/plan start')
-  await compare(partial, ['plan_edit', 'plan_read', 'plan_write', 'todo_list', 'ask_user_question', 'list_agents'])
+  await compare(partial, ['plan_read', 'plan_write', 'todo_list', 'ask_user_question', 'list_agents'])
   await partial.session.prompt('/plan exit')
   await compare(partial, ordinary.filter((name) => !excluded.includes(name)))
 })

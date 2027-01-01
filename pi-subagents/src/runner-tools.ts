@@ -7,7 +7,7 @@ import { mcpScope } from './mcp-scope.ts'
 export const builtins = new Set(['read', 'grep', 'find', 'ls', 'write', 'edit', 'bash', 'powershell'])
 export const extensionTool = /^ext:((?:@[\w.-]+\/)?[\w.][\w.-]*)\/([\w.][\w.-]*)$/
 export const mcpTool = /^mcp__[\w.][\w.-]*?__[\w.][\w.-]*$/
-const reserved = new Set(['spawn_agent', 'list_agents', 'wait_agent', 'stop_agent', 'resume_agent', 'send_message',
+const reserved = new Set(['spawn_agent', 'list_agents', 'wait_agent', 'stop_agent', 'resume_agent', 'followup_agent', 'send_message',
   'codemode', 'tool_search', 'list_mcp_resources', 'read_mcp_resource', 'list_mcp_resource_templates'])
 
 function aliases(file: string) {

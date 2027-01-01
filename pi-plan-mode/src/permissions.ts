@@ -18,7 +18,7 @@ import { agentHome } from './common/storage.ts'
 type Rules = Record<string, boolean>
 type Config = { tools: Rules; skills: Rules }
 const builtins = ['read', 'ls', 'find', 'grep']
-const fixed = ['plan_read', 'plan_write', 'plan_edit']
+const fixed = ['plan_read', 'plan_write']
 const file = () => join(agentHome(), 'pi-plan-mode.json')
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
@@ -206,7 +206,7 @@ export function permissions(pi: ExtensionAPI) {
         })
         const row = await pickPermission(
           c,
-          tools ? '规划工具 · 固定保留 plan_read、plan_write 和 plan_edit' : '规划技能 · 单项优先',
+          tools ? '规划工具 · 固定保留 plan_read 和 plan_write' : '规划技能 · 单项优先',
           rows,
           focus,
         )

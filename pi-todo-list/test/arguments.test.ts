@@ -29,7 +29,7 @@ test('五工具声明保持精简，序列化后的枚举和操作字段仍受�
   assert.match(tools.find(t => t.name === 'todo_list').description, /known IDs.*todo_get.*version/i)
   const getDescription = tools.find(t => t.name === 'todo_get').description
   assert.match(getDescription, /selfRef.*hand[ -]?off/i)
-  assert.match(getDescription, /all.*item IDs/i)
+  assert.doesNotMatch(declarations.join(''), /itemId|move_detail|replace_detail|add_detail|remove_detail/)
   assert.match(getDescription, /all.*evidence/i)
   assert.match(getDescription, /applied.*version.*request.*missing/i)
   assert.match(tools.find(t => t.name === 'todo_status').description, /completed.*omit evidence.*result/i)
@@ -49,7 +49,8 @@ test('五工具声明保持精简，序列化后的枚举和操作字段仍受�
   const edit = schemas.get('todo_edit')
   const move = { op: 'move_detail', id: 'T1', section: 'constraints', itemId: 'C1', to: 'acceptance' }
   assert.equal(Value.Check(edit, { changes: [move] }), false)
-  assert.equal(Value.Check(edit, { version: 1, changes: [move] }), true)
+  assert.equal(Value.Check(edit, { version: 1, changes: [move] }), false)
+  assert.equal(Value.Check(edit, { version: 1, changes: [{ id: 'T1', detail: { suggestions: [] } }] }), true)
   const create = schemas.get('todo_create')
   const row = { title: 'New' }
   assert.equal(Value.Check(create, { tasks: [row] }), true)
@@ -170,7 +171,7 @@ for (const raw of [true, false]) {
       await assert.rejects(call('todo_edit', { version: bad, changes: [patch] }), /Invalid version/)
     for (const value of [false, 1, null, { text: 'not a string' }]) {
       await assert.rejects(call('todo_create', { tasks: [{ title: 'Extra', detail: { constraints: [value] } }] }))
-      await reject({ op: 'add_detail', id: 'T1', section: 'constraints', text: value })
+      await reject({ id: 'T1', detail: { constraints: [value] } })
       await reject({ ...patch, goal: value })
       await assert.rejects(call('todo_status', { ...complete, evidence: value }))
     }
@@ -387,11 +388,10 @@ test('已知编号时用单项版本连续移动和删除详情，回执可定�
   const before = await read()
   assert.match(before.detailText, /S2.*保留前导零[\s\S]*S3.*自动打开文件/)
   const changes = [
-    { op: 'move_detail', id, section: 'suggestions', itemId: 'S2', to: 'constraints' },
-    { op: 'remove_detail', id, section: 'suggestions', itemId: 'S3' },
+    { id, detail: { constraints: ['保持列序', '保留前导零'], suggestions: ['冻结表头', '标注单位'] } },
   ]
   const saved = await call('todo_edit', { version: before.version, changes })
-  assert.deepEqual(saved.applied, changes.map(row => ({ ...row, title: '导出' })))
+  assert.deepEqual(saved.applied[0].replacedSections, ['constraints', 'suggestions'])
   const done = await call('todo_status', { version: saved.version, id, status: 'completed' })
   const after = await read()
   assert.equal(after.version, done.version)
@@ -590,4 +590,24 @@ test('未知编号和缺少定位参数提示重新读清单及正确的详情�
   await assert.rejects(call('todo_edit', { version: 1, changes: [{ op: 'patch', id: 'wrong', goal: 'New' }] }), /Unknown task: wrong[\s\S]*todo_list/)
   await assert.rejects(call('todo_edit', { changes: [{ op: 'patch', id: 'T', goal: 'New' }] }), missingVersion)
   assert.equal((await call('todo_list', {})).version, 1)
+})
+
+test('section snapshots preserve untouched items and duplicate identities, reject stale writes, and clear explicitly', async () => {
+  const call = createCaller()
+  const id = 'R'
+  const before = await call('todo_create', { tasks: [{ id, title: 'check', detail: {
+    constraints: ['one', 'two', 'one'], suggestions: ['keep'], acceptance: ['verify'],
+  } }] })
+  const read = () => call('todo_get', { id, section: 'all' })
+  const edit = (version, detail) => call('todo_edit', { version, changes: [{ id, detail }] })
+  const next = await edit(before.version, { constraints: ['one', 'one', 'two'], suggestions: [] })
+  const view = await read()
+  assert.match(view.detailText, /C1.*one[\s\S]*C3.*one[\s\S]*C2.*two[\s\S]*A1.*verify/)
+  assert.doesNotMatch(view.detailText, /keep/)
+  const same = await edit(next.version, { constraints: ['one', 'one', 'two'] })
+  assert.equal(same.version, next.version)
+  const other = await call('todo_create', { tasks: [{ title: 'unrelated' }] })
+  await assert.rejects(edit(next.version, { constraints: [] }), /Stale version/)
+  await assert.rejects(edit(other.version, { constraints: [''] }))
+  assert.equal((await read()).detailText, view.detailText)
 })

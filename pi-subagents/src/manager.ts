@@ -7,6 +7,7 @@ import { expandWork, type Participant, type Resolved } from './work-refs.ts'
 import type { Role, Runner, RunnerOptions, Settings, TaskView } from './contracts.ts'
 
 const refType = 'pi-subagents/owner-v1'
+const recoverable = (r: Round) => ['stopped', 'paused', 'interrupted', 'blocked', 'failed'].includes(r.state)
 const open = (r: Round) => ['running', 'stopping', 'queued'].includes(r.state)
 const view = ({ messages, order, notice, version, ...r }: Round): TaskView => ({ ...r })
 const ticket = (r: Round) => ({ id: r.id, run: r.run, state: r.state })
@@ -283,8 +284,14 @@ export class Manager {
     this.schedule()
     this.changed()
   }
+  hasRecoverable() {
+    return this.items().some(t => recoverable(current(t)))
+  }
+  roleChoices() {
+    return readRoles(this.root).roles.map(({ name, description }) => ({ name, description: brief(description) }))
+  }
   roles() {
-    return readRoles(this.root).roles.map((r) => r.name)
+    return this.roleChoices().map(r => r.name)
   }
   private role(name: string): Role {
     const { roles, errors } = readRoles(this.root)
@@ -390,13 +397,10 @@ export class Manager {
     this.check()
     const t = this.get(id)
     const old = current(t)
-    if (open(old)) {
-      if (text) return this.send(id, text)
-      return ticket(old)
-    }
+    if (!recoverable(old)) throw Error('Cannot resume in state ' + old.state)
     this.role(t.role)
+    const r = this.enqueue(t, text === undefined ? undefined : valid(text))
     t.effects = {}
-    const r = this.enqueue(t, text ? valid(text) : undefined)
     if (old.state === 'blocked' || old.state === 'interrupted') {
       const carried = old.messages.filter((m) => m.state !== 'delivered')
       for (const m of carried) m.state = 'unused'

@@ -273,9 +273,9 @@ test('绕过工具参数校验也不能指定条目 ID、全量替换或混用�
     assert.throws(() => attempt({ op: 'add', title: '新', detail: { acceptance: [entry] } }), /strings only/)
   for (const extra of [{ id: 'A1' }, { id: '' }, { ref: 'D1' }, { to: 'constraints' }])
     assert.throws(() => attempt({ ...update, detailPatch: [{ ...add, ...extra }] }), /detailPatch.add/)
-  for (const detail of [{}, { constraints: [] }, { acceptance: ['x'] }])
-    assert.throws(() => attempt({ ...update, detail }), /Use detailPatch/)
-  assert.throws(() => attempt({ ...update, detail: {}, detailPatch: [add] }), /Use detailPatch/)
+  for (const detail of [{}, { constraints: null }, { acceptance: [1] }])
+    assert.throws(() => attempt({ ...update, detail }), /detail|array|strings/)
+  assert.throws(() => attempt({ ...update, detail: {}, detailPatch: [add] }), /detail|array|strings/)
   assert.throws(() => attempt({ op: 'add', title: '新', detailPatch: [add] }), /requires update/)
   assert.throws(() => attempt({ ...update, detailPatch: [] }), /non-empty/)
   assert.throws(() => attempt({ ...update, detailPatch: [
@@ -1026,7 +1026,7 @@ test('详情校验错误给出具体中文提示，不暴露工具专用字段',
   const patch = (item: unknown) => ({ ...update, detailPatch: [item] })
   const add = { op: 'add', section: 'acceptance', text: '内容' }
   const cases: [unknown, RegExp][] = [
-    [{ ...update, detail: {} }, /已有任务请增量编辑详情/],
+    [{ ...update, detail: {} }, /按分类填写/],
     [{ ...create, detailPatch: [add] }, /仅更新已有任务/],
     [{ ...create, detail: null }, /按分类填写/],
     [{ ...create, detail: { other: [] } }, /详情分类无效/],
@@ -1099,7 +1099,7 @@ test('工具参数按操作校验，旧状态调用拒绝，中文简介可卸�
   const checkCreate = (tasks: any[]) => Value.Check(create.parameters, { tasks })
   for (const validate of [checkCreate, check]) {
     const change = validate === checkCreate ? { title: 'New' } : { op: 'patch', id: 'X' }
-    assert.equal(validate([{ ...change, detail: { acceptance: ['Test'] } }]), validate === checkCreate)
+    assert.equal(validate([{ ...change, detail: { acceptance: ['Test'] } }]), true)
     assert.equal(validate([{ ...change, detail: { acceptance: [{ id: 'A2', text: 'Verify' }] } }]), false)
     const add = { op: 'add', section: 'acceptance', text: 'Verify' }
     assert.equal(validate([{ ...change, detailPatch: [add] }]), false)
@@ -1112,9 +1112,8 @@ test('工具参数按操作校验，旧状态调用拒绝，中文简介可卸�
   assert.equal(check([]), false)
   const rows = Array(100).fill({ op: 'patch', id: 'X', title: '一' })
   assert.equal(check(rows), true)
-  // The limit applies after consecutive detail edits have been grouped.
   await assert.rejects(write.execute('limit', { version: 0, changes: [...rows, rows[0]] }, undefined, undefined, ctx), /Change limit/)
-  assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', text: 'Verify' }]), true)
+  assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', text: 'Verify' }]), false)
   assert.equal(check([{ op: 'add_detail', id: 'X', section: 'acceptance', itemId: 'A1', text: 'Verify' }]), false)
   assert.equal(check([{ op: 'move_detail', id: 'X', section: 'acceptance', to: 'constraints' }]), false)
   const prepared = create.prepareArguments({ tasks: [
@@ -1185,7 +1184,7 @@ test('共同层英文错误映射为中文，用户原文与生成的详情标�
   assert.match(errorZh('Missing version'), /版本号/)
 })
 
-test('平铺详情操作与清单更新共享原子批次和变更上限', async () => {
+test('分区替换与清单更新共享原子批次和变更上限', async () => {
   const { pi, ctx } = makeHost()
   const registered: any[] = []
   pi.on = () => {}
@@ -1197,26 +1196,23 @@ test('平铺详情操作与清单更新共享原子批次和变更上限', async
   const create = registered.find(t => t.name === 'todo_create')
   await create.execute('new', { tasks: ids.map(id => ({ id, title: id })) }, undefined, undefined, ctx)
   const before = ensureTodo(pi, ctx)
-  const batch = ids.flatMap(id => [
-    { op: 'patch', id, goal: 'Goal' },
-    { op: 'add_detail', id, section: 'constraints', text: 'Rule' },
-    { op: 'add_detail', id, section: 'acceptance', text: 'Check' },
-  ])
+  const batch = ids.map(id => ({
+    op: 'patch', id, goal: 'Goal', detail: { constraints: ['Rule'], acceptance: ['Check'] },
+  }))
   assert(Value.Check(write.parameters, { changes: batch, version: before.version }))
   await assert.rejects(invoke(batch), /Missing version/)
   await assert.rejects(invoke([...batch, { op: 'patch', id: ids[0], goal: 'Extra' }], before.version), /Change limit/)
-  await assert.rejects(invoke([...batch, {
-    op: 'move_detail', id: ids.at(-1), section: 'suggestions', itemId: 'S1', to: 'constraints',
-  }], before.version), /Item not found/)
+  await assert.rejects(invoke([...batch.slice(0, 99), {
+    id: ids.at(-1), detail: { constraints: [''] },
+  }], before.version), /Change 100/)
   assert.deepEqual(ensureTodo(pi, ctx), before)
   const saved = await invoke(batch, before.version)
   assert.equal(saved.details.version, before.version + 1)
   assert.equal(saved.details.applied.length, 100)
   assert.deepEqual(JSON.parse(saved.content[0].text).applied.map((x: any) => x.op), batch.map(x => x.op))
   const changed = await invoke([
-    { op: 'move_detail', id: 't0', section: 'acceptance', itemId: 'A1', to: 'constraints' },
-    { op: 'replace_detail', id: 't0', section: 'constraints', itemId: 'A1', text: 'Double check' },
-    { op: 'remove_detail', id: 't0', section: 'constraints', itemId: 'C1' },
+    { id: 't0', detail: { constraints: ['Check'], acceptance: [] } },
+    { id: 't0', detail: { constraints: ['Double check'] } },
   ], saved.details.version)
   assert.equal(changed.details.version, before.version + 2)
   const d = ensureTodo(pi, ctx).active!.tasks[0].detail!
@@ -1238,7 +1234,7 @@ test('普通读取省略常规提示，完整读取开放任务的详情时才�
   ] })
   const all = { id: 'A', section: 'all' }
   const full = await read(all)
-  assert.match(full.message, /All sections included.*item IDs.*version/)
+  assert.match(full.message, /All sections included.*sections.*version/)
   assert.doesNotMatch(full.message, /No linked sources|selfRef/)
   assert.match(full.detailText, /Constraints[\s\S]*C1[\s\S]*离线[\s\S]*Suggestions[\s\S]*Acceptance[\s\S]*A1[\s\S]*通过/)
   assert.match(full.item.selfRef, /^work:/)
@@ -1390,10 +1386,10 @@ test('回执按执行顺序保留改名、目标、详情条目和被删除的�
   const first = await add('原任务', '原目标')
   const changes = [
     { op: 'patch', id: 'T', title: '  新标题 ', goal: ' 修订\n目标 ' },
-    { op: 'add_detail', id: 'T', section: 'constraints', text: '  初稿\r\n正文\u0001 ' },
-    { op: 'move_detail', id: 'T', section: 'constraints', itemId: 'C1', to: 'suggestions' },
-    { op: 'remove_detail', id: 'T', section: 'suggestions', itemId: 'C1' },
-    { op: 'add_detail', id: 'T', section: 'constraints', text: '新增正文' },
+    { op: 'patch', id: 'T', detail: { constraints: ['  初稿\r\n正文\u0001 '] } },
+    { op: 'patch', id: 'T', detail: { constraints: [], suggestions: ['初稿\n正文'] } },
+    { op: 'patch', id: 'T', detail: { suggestions: [] } },
+    { op: 'patch', id: 'T', detail: { constraints: ['新增正文'] } },
     { op: 'patch', id: 'T', goal: '' },
     { op: 'remove', id: 'T' },
   ]
@@ -1401,13 +1397,12 @@ test('回执按执行顺序保留改名、目标、详情条目和被删除的�
   const last = await add('复用编号')
   const applied = [...first.applied, ...JSON.parse(output.content[0].text).applied, ...last.applied]
   assert.deepEqual(applied.map((x: any) => x.title), ['原任务', ...Array(7).fill('新标题'), '复用编号'])
-  assert.deepEqual(applied.slice(2, 6).map((x: any) => x.itemId), ['C1', 'C1', 'C1', 'C2'])
+  assert.deepEqual(applied[3].replacedSections, ['constraints', 'suggestions'])
   assert.deepEqual(applied.map((x: any) => x.op), ['add', ...changes.map(x => x.op), 'add'])
   assert.equal(applied[0].goal, '原目标')
   assert.equal(applied[1].goal, '修订 目标')
-  assert.equal(applied[3].to, 'suggestions')
   assert.equal(applied[6].goal, '')
-  assert.deepEqual(applied.slice(2, 6).map((x: any) => x.text), ['初稿\n正文', undefined, undefined, '新增正文'])
+  assert.doesNotMatch(output.content[0].text, /初稿|新增正文/)
   assert.doesNotMatch(output.content[0].text, /detailItem/)
 })
 
@@ -1437,20 +1432,18 @@ test('回执逐步记录详情和完成结果，不泄露旧结果', async () =>
     const out = await tools.find(t => t.name === name).execute('write', { version, changes }, undefined, undefined, ctx)
     return JSON.parse(out.content[0].text)
   }
-  const item = { id: 'T', section: 'acceptance', itemId: 'A1' }
+  const edit = (text: string) => ({ id: 'T', detail: { acceptance: [text] } })
   const complete = { status: 'completed', id: 'T' }
   const reopen = { status: 'pending', id: 'T' }
   const created = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'T', title: '测试' }] })
   const edited = await write('todo_edit', created.version, [
-    { op: 'add_detail', id: 'T', section: item.section, text: '初稿' },
-    { op: 'replace_detail', ...item, text: ' 修订\r\n一 ' },
-    { op: 'replace_detail', ...item, text: '修订二' },
+    edit('初稿'), edit(' 修订\r\n一 '), edit('修订二'),
   ])
   const done = await write('todo_status', edited.version, [
     { ...complete, evidence: ' 第一次\r\n通过 ' },
     { ...complete, evidence: '第二次通过' },
   ])
-  assert.deepEqual(edited.applied.map((x: any) => x.text), ['初稿', '修订\n一', '修订二'])
+  assert.deepEqual(edited.applied.map((x: any) => x.replacedSections), Array(3).fill(['acceptance']))
   assert.deepEqual(done.applied.map((x: any) => x.evidence), ['第一次\n通过', '第二次通过'])
   const empty = await write('todo_status', done.version, [complete, reopen, { ...complete, evidence: '  ' }])
   assert.deepEqual(empty.applied, [complete, reopen, complete].map(change => ({ ...change, title: '测试' })))
@@ -1458,16 +1451,16 @@ test('回执逐步记录详情和完成结果，不泄露旧结果', async () =>
   const prefix = '字'.repeat(239) + '🐱'
   const full = prefix + '尾'
   const pending = await write('todo_status', empty.version, [reopen])
-  const body = await write('todo_edit', pending.version, [{ op: 'replace_detail', ...item, text: full }])
+  const body = await write('todo_edit', pending.version, [edit(full)])
   const evidence = await write('todo_status', body.version, [{ ...complete, evidence: full }])
-  assert.deepEqual([body.applied[0].text, evidence.applied[0].evidence], [prefix, prefix])
-  assert.ok(body.applied[0].truncated && evidence.applied[0].truncated)
+  assert.equal(evidence.applied[0].evidence, prefix)
+  assert.ok(!body.applied[0].text && evidence.applied[0].truncated)
   const task = ensureTodo(pi, ctx).active!.tasks[0]
   assert.equal(task.evidence?.text, full)
   assert.equal(readDocument(ctx, task.detail!).acceptance[0].text, full)
 })
 
-test('批量压缩省略详情正文和证据，保留操作顺序、标题及条目标识', async () => {
+test('批量压缩省略详情正文和证据，保留操作顺序、标题及分类', async () => {
   const { pi, ctx } = makeHost()
   const tools: any[] = []
   pi.on = () => {}
@@ -1475,14 +1468,14 @@ test('批量压缩省略详情正文和证据，保留操作顺序、标题及�
   registerTools(pi)
   const text = '长'.repeat(300)
   const created = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'T', title: '批量' }] })
-  const changes = Array.from({ length: 40 }, () => ({ op: 'add_detail', id: 'T', section: 'constraints', text }))
+  const changes = Array.from({ length: 40 }, () => ({ op: 'patch', id: 'T', goal: text, detail: { constraints: [text] } }))
   const out = await tools.find(t => t.name === 'todo_edit').execute('write', { version: created.version, changes }, undefined, undefined, ctx)
   const edit = JSON.parse(out.content[0].text)
   const { applied, compact, version } = edit
   assert.equal(compact, true)
   assert.deepEqual(applied.map((x: any) => x.op), changes.map(x => x.op))
   assert.ok(applied.every((x: any) => x.id === 'T' && x.title === '批量'))
-  assert.equal(applied[39].itemId, 'C40')
+  assert.deepEqual(applied[39].replacedSections, ['constraints'])
   assert.doesNotMatch(out.content[0].text, /长|truncated|evidence/)
   const statuses = Array.from({ length: 50 }, () => ({ id: 'T', status: 'completed', evidence: text }))
   const result = await tools.find(t => t.name === 'todo_status').execute('status', { version, changes: statuses }, undefined, undefined, ctx)

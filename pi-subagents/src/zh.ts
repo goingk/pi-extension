@@ -79,6 +79,7 @@ const phrases: Record<string, string> = {
   'Unknown or invalid role ': '角色无效或已删除 ',
   'Run requires task ID': '查询轮次需要任务 ID',
   'Run not found': '找不到指定轮次',
+  'Cannot resume in state ': '当前状态不允许恢复：',
   'Message rejected in state ': '消息未执行，当前状态 ',
   'Undelivered revisions. Verify current refs ': '本轮有未送达的修订，请核对最新工作引用 ',
   'At least one task ID required': '请指定至少一个任务',

@@ -8,7 +8,7 @@ import { writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { loadState, saveState } from './common/storage.ts'
-import { type Plan, PLAN, begin, history, revise, checkBody, locked, writable } from './model.ts'
+import { type Plan, PLAN, begin, history, revise, updateDraft, checkBody, locked, writable } from './model.ts'
 import { permissions, type Permissions } from './permissions.ts'
 import { errorZh } from './zh.ts'
 import { attachTools } from './tools.ts'
@@ -71,7 +71,7 @@ function contextNote(c: Ctx, p: Plan | undefined) {
   const token =
     !p || p.status === 'archived'
       ? 'off'
-      : [p.planId, writable(p) ? 'planning' : p.status, p.revision, p.approvalId].join(':')
+      : [p.planId, writable(p) ? 'planning' : p.status, p.revision, p.approvalId, p.manualDraft].join(':')
   if (message?.details?.token === token || (!message && token === 'off')) return
   let content = 'Planning ended. Do not auto-resume prior work.'
   if (p && p.status !== 'archived') {
@@ -79,7 +79,11 @@ function contextNote(c: Ctx, p: Plan | undefined) {
       content =
         'Approved plan started. Get reapproval before changing goals, constraints or acceptance criteria.\n' +
         launchNote(p)
-    else if (writable(p)) content = planningNote
+    else if (writable(p)) {
+      content = planningNote
+      if (p.manualDraft === p.draftId)
+        content += ' The user edited the plan. Read plan_read({}) before discussing or replacing it. Preserve user changes.'
+    }
     else content = 'Approved and saved. Await user start before implementing or delegating.'
   }
   return { customType: HISTORY, display: false, details: { token }, content }
@@ -257,6 +261,7 @@ export default function planMode(pi: ExtensionAPI) {
         }
         if (p && p.status !== 'archived') {
           choices['查看方案'] = 'show'
+          if (p.status !== 'handoff') choices['手动编辑 Markdown'] = 'edit'
           if (p.status !== 'planning') choices['修订方案'] = 'revise'
           choices['导出到 PLAN.md'] = 'export'
           if (!p.approved && p.previous) choices['取消修订并恢复原批准版本'] = 'exit'
@@ -313,13 +318,14 @@ export default function planMode(pi: ExtensionAPI) {
       if (op === 'help') {
         notify(
           c,
-          '/plan <需求> · start · show · finalize · review · approve · implement · fresh · revise · export [文件] · history · settings · exit',
+          '/plan <需求> · start · edit · show · finalize · review · approve · implement · fresh · revise · export [文件] · history · settings · exit',
         )
         return
       }
       if (
         ![
           'receive',
+          'edit',
           'show',
           'review',
           'finalize',
@@ -344,6 +350,18 @@ export default function planMode(pi: ExtensionAPI) {
         return
       }
       if (!p || p.status === 'archived') throw Error('没有活动方案。用 /plan <需求> 开始')
+      if (op === 'edit') {
+        if (!c.hasUI || !c.ui.editor) throw Error('请在支持编辑器的交互会话中使用 /plan edit')
+        if (p.status === 'handoff') throw Error('方案正在移交，暂时无法编辑')
+        const body = await c.ui.editor('编辑方案 Markdown · 保存后待审阅', p.body)
+        if (body === undefined || body === p.body) return
+        verify(c, stamp)
+        const draft = p.approved ? revise(p) : p
+        const next = updateDraft(draft, { body, baseDraft: draft.draftId, status: 'ready' })
+        put(c, { ...next, manualDraft: next.draftId })
+        notify(c, '手动修改已保存，使用 /plan review 审阅或 /plan approve 批准。')
+        return
+      }
       if (op === 'receive') {
         if (!arg || p.status !== 'handoff' || p.handoff !== arg || p.owner !== sid(c))
           throw Error('交接标记无效或已经使用')

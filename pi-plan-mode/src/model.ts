@@ -9,6 +9,7 @@ export type Plan = {
   owner: string
   status: 'planning' | 'ready' | 'saved' | 'running' | 'archived' | 'handoff'
   draftId: string
+  manualDraft?: string
   revision: number
   approved: boolean
   approvalId: string
@@ -89,9 +90,7 @@ export function checkBody(body: string) {
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(body)) throw Error('Invalid control character in Markdown')
 }
 
-type DraftInput = { status?: 'draft' | 'ready' } & (
-  { body?: string; baseDraft?: string } | { oldText: string; newText: string; baseDraft: string }
-)
+type DraftInput = { status?: 'draft' | 'ready'; body?: string; baseDraft?: string }
 
 export function updateDraft(p: Plan, input: DraftInput): Plan {
   if (!writable(p)) throw Error('Tool unavailable in this phase')
@@ -99,18 +98,8 @@ export function updateDraft(p: Plan, input: DraftInput): Plan {
   if (input.baseDraft !== undefined && input.baseDraft !== p.draftId)
     throw Error('Stale draft. Read again with plan_read({})')
 
-  let body: string
-  if ('oldText' in input) {
-    const { oldText, newText } = input
-    const at = p.body.indexOf(oldText)
-    if (at < 0) throw Error('Text not found. Use exact oldText from plan_read({})')
-    if (p.body.indexOf(oldText, at + 1) >= 0) throw Error('Ambiguous oldText. Include more surrounding text')
-    // Literal replacement preserves indentation, line endings and dollar signs.
-    body = p.body.slice(0, at) + newText + p.body.slice(at + oldText.length)
-  } else {
-    if (input.body === undefined && input.status !== 'ready') throw Error('Supply body or mark the existing draft ready')
-    body = input.body ?? p.body
-  }
+  if (input.body === undefined && input.status !== 'ready') throw Error('Supply body or mark the existing draft ready')
+  const body = input.body ?? p.body
   checkBody(body)
   return {
     ...p,

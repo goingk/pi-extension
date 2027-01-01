@@ -143,11 +143,13 @@ function createQuestionnaireComponent(
   signal?: AbortSignal,
 ): Component & { dispose?(): void } {
   const state = createQuestionnaireState([...questions])
-  let cached: { width: number; lines: string[] } | undefined
+  let cached: { width: number; rows: number; lines: string[] } | undefined
   let settled = false
   let previewScroll = 0
   let previewMaxScroll = 0
-  let previewScrollable = false
+  let reviewScroll = 0
+  let reviewMaxScroll = 0
+  let reviewPage = 1
 
   const editorTheme: EditorTheme = {
     borderColor: (s) => theme.fg('accent', s),
@@ -253,6 +255,7 @@ function createQuestionnaireComponent(
 
   function switchAndRefresh(delta: number): void {
     previewScroll = 0
+    reviewScroll = 0
     switchTab(state, delta)
     refresh()
   }
@@ -282,6 +285,26 @@ function createQuestionnaireComponent(
       openEditor('notes')
       return
     }
+    const q = currentQuestion(state)
+    if (q && matchesKey(data, Key.backspace)) {
+      state.drafts[state.tab] = { choice: null, selected: [], custom: '' }
+      state.hint = '已清空本题回答'
+      refresh()
+      return
+    }
+    if (!q && (matchesKey(data, Key.pageUp) || matchesKey(data, Key.pageDown))) {
+      const change = matchesKey(data, Key.pageUp) ? -reviewPage : reviewPage
+      reviewScroll = Math.max(0, Math.min(reviewMaxScroll, reviewScroll + change))
+      refresh()
+      return
+    }
+    const number = /^[1-9]$/.test(data) ? Number(data) : 0
+    if (number && !q && number <= state.questions.length) {
+      switchAndRefresh(number - 1 - state.tab)
+      return
+    }
+    const shortcut = !!q && number > 0 && number <= q.options.length
+    if (shortcut) state.cursors[state.tab] = number - 1
     if (matchesKey(data, Key.pageUp)) {
       previewScroll = Math.max(0, previewScroll - PREVIEW_PAGE)
       refresh()
@@ -292,14 +315,13 @@ function createQuestionnaireComponent(
       refresh()
       return
     }
-    const q = currentQuestion(state)
     const cursor = state.cursors[state.tab] ?? 0
     if (q?.multiSelect && cursor < q.options.length && (matchesKey(data, Key.space) || data === ' ')) {
       toggleMultiOption(state, cursor)
       refresh()
       return
     }
-    if (matchesKey(data, Key.enter)) {
+    if (shortcut || matchesKey(data, Key.enter)) {
       const action = activateRow(state)
       if (action === 'open-custom') {
         openEditor('custom')
@@ -319,6 +341,7 @@ function createQuestionnaireComponent(
   }
 
   function handleInput(data: string): void {
+    if (settled) return
     if (state.mode !== 'nav') {
       handleEditorInput(data)
       return
@@ -339,42 +362,17 @@ function createQuestionnaireComponent(
       )
     }
     const reviewActive = state.tab === state.questions.length
-    const reviewText = ` 审阅/提交 ${hasAnyInput(state) ? '✓' : '○'} `
-    tokens.push(
-      reviewActive
-        ? theme.bg('selectedBg', theme.fg('text', theme.bold(reviewText)))
-        : theme.fg(hasAnyInput(state) ? 'success' : 'muted', reviewText),
-    )
-
-    let line = ''
-    let lineWidth = 0
-    const flush = () => {
-      if (lineWidth > 0) {
-        lines.push(line)
-        line = ''
-        lineWidth = 0
-      }
+    const reviewText = ' 审阅 '
+    tokens.push(reviewActive ? theme.bg('selectedBg', theme.bold(reviewText)) : theme.fg('muted', reviewText))
+    const full = tokens.join(' ')
+    if (visibleWidth(full) <= width) lines.push(full)
+    else {
+      const compact = state.questions.map((_, i) => {
+        const label = String(i + 1) + (isAnswered(state, i) ? '✓' : '○')
+        return state.tab === i ? theme.bg('selectedBg', theme.bold(label)) : theme.fg('muted', label)
+      }).join(' ')
+      lines.push(truncateToWidth(compact + tokens.at(-1), width, '…'))
     }
-    for (const token of tokens) {
-      const tokenWidth = visibleWidth(token)
-      if (tokenWidth > width) {
-        flush()
-        lines.push(truncateToWidth(token, width, '…'))
-        continue
-      }
-      if (lineWidth === 0) {
-        line = token
-        lineWidth = tokenWidth
-      } else if (lineWidth + 1 + tokenWidth <= width) {
-        line += ` ${token}`
-        lineWidth += 1 + tokenWidth
-      } else {
-        flush()
-        line = token
-        lineWidth = tokenWidth
-      }
-    }
-    flush()
   }
 
   function buildOptionLines(paneWidth: number, q: QuestionData): string[] {
@@ -390,7 +388,7 @@ function createQuestionnaireComponent(
         ? checked
           ? theme.fg('success', '[x] ')
           : theme.fg('muted', '[ ] ')
-        : ''
+        : draft.choice === i ? theme.fg('success', '✓ ') : ''
       const base = `${i + 1}. ${sanitizeInline(option.label)}`
       const styledLabel = theme.fg(focused ? 'accent' : 'text', focused ? theme.bold(base) : base)
       const previewMark = option.preview ? theme.fg('dim', ' [预览]') : ''
@@ -411,18 +409,19 @@ function createQuestionnaireComponent(
       out.push(
         ...wrapWithPrefix(
           customPrefix,
-          box + theme.fg(customFocused ? 'accent' : 'text', label) + theme.fg('dim', ' (Enter 编辑)'),
+          box + theme.fg(customFocused ? 'accent' : 'text', label),
           paneWidth,
         ),
       )
     } else {
       const customActive = customText.length > 0 && draft.choice === null
-      const label = customText ? `自定义回答：${shortText(customText)}` : CUSTOM_OPTION_LABEL
+      const label = customText
+        ? `${customActive ? '✓ 自定义回答' : '未选草稿'}：${shortText(customText)}`
+        : CUSTOM_OPTION_LABEL
       out.push(
         ...wrapWithPrefix(
           customPrefix,
-          theme.fg(customFocused ? 'accent' : customActive ? 'success' : 'text', label) +
-            theme.fg('dim', ' (Enter 编辑)'),
+          theme.fg(customFocused ? 'accent' : customActive ? 'success' : 'text', label),
           paneWidth,
         ),
       )
@@ -478,9 +477,8 @@ function createQuestionnaireComponent(
     pushPrefixed(
       ' ',
       theme.fg('accent', theme.bold(`第 ${state.tab + 1}/${state.questions.length} 题`)) +
-        theme.fg('dim', ` · ${modeLabel} · ${sanitizeInline(q.header)}`),
+        theme.fg('dim', ` · ${modeLabel}` + headerSuffix(q, state.tab)),
     )
-    pushBlank()
     pushPrefixed(' ', theme.fg('text', sanitizeMultiline(q.question)))
     pushBlank()
 
@@ -514,7 +512,6 @@ function createQuestionnaireComponent(
             rightWidth,
           ),
         )
-        previewScrollable = true
       }
       const rows = Math.max(leftLines.length, rightLines.length)
       for (let i = 0; i < rows; i++) {
@@ -542,8 +539,11 @@ function createQuestionnaireComponent(
           `预览 ${previewScroll + 1}-${previewScroll + visible.length}/${total} 行 · PgUp/PgDn 滚动`,
         ),
       )
-      previewScrollable = true
     }
+  }
+
+  function headerSuffix(q: QuestionData, i: number): string {
+    return q.header === 'Q' + (i + 1) ? '' : ' · ' + sanitizeInline(q.header)
   }
 
   function formatDraftAnswer(draftIndex: number): { text: string; answered: boolean } {
@@ -556,7 +556,7 @@ function createQuestionnaireComponent(
         .filter((_, index) => draft.selected.includes(index))
         .map((option) => sanitizeInline(option.label))
       const custom = sanitizeMultiline(draft.custom)
-      if (qData.multiSelect && custom) {
+      if (custom && !labels.includes(custom)) {
         return {
           text: `${labels.length > 0 ? `${displayChoices(labels)}；` : ''}自定义：${custom}`,
           answered: true,
@@ -577,7 +577,7 @@ function createQuestionnaireComponent(
       ' ',
       theme.fg(
         'muted',
-        `共 ${state.questions.length} 题 · 已答 ${state.questions.length - unanswered.length} 题 · 未答 ${unanswered.length} 题`,
+        `已答 ${state.questions.length - unanswered.length} 题 · 未答 ${unanswered.length} 题`,
       ),
     )
     pushBlank()
@@ -588,7 +588,7 @@ function createQuestionnaireComponent(
         ' ',
         theme.fg(
           answered ? 'accent' : 'warning',
-          `第 ${i + 1} 题 · ${sanitizeInline(q.header)}${q.multiSelect ? ' · 多选' : ' · 单选'}`,
+          `第 ${i + 1} 题${headerSuffix(q, i)}${q.multiSelect ? ' · 多选' : ' · 单选'}`,
         ),
       )
       pushPrefixed('  ', theme.fg('text', sanitizeMultiline(q.question)))
@@ -597,35 +597,28 @@ function createQuestionnaireComponent(
       if (note) pushPrefixed('  ', theme.fg('muted', `单题备注：${sanitizeMultiline(note)}`))
       pushBlank()
     }
-    if (unanswered.length > 0) {
-      const list = unanswered.map((i) => `第 ${i + 1} 题`).join('、')
-      pushPrefixed(
-        ' ',
-        theme.fg('warning', `未回答：${list}。提交后这些题会明确标记为「未回答」，不会被视为已回答。`),
-      )
-      pushBlank()
-    }
     const globalNote = state.globalNote.trim()
     if (globalNote) {
       pushPrefixed(' ', theme.fg('muted', '全局备注：') + theme.fg('text', sanitizeMultiline(globalNote)))
-    } else {
-      pushPrefixed(' ', theme.fg('muted', '全局备注：未填写（按 n 编辑）'))
     }
-    pushBlank()
+  }
+
+  function renderActions(pushPrefixed: (prefix: string, text: string) => void): void {
     const cursor = state.cursors[state.tab] ?? 0
     const canSubmit = hasAnyInput(state)
+    const missing = unansweredIndexes(state).length
     const submitSelected = cursor === 0
     pushPrefixed(
       submitSelected ? theme.fg('accent', '› ') : '  ',
       theme.fg(
         submitSelected ? 'accent' : canSubmit ? 'success' : 'dim',
-        `提交回答${canSubmit ? '' : '（尚无可提交内容）'}`,
+        !canSubmit ? '提交回答（空白）' : missing ? `提交回答（未答 ${missing} 题）` : '提交回答',
       ),
     )
     const cancelSelected = cursor === 1
     pushPrefixed(
       cancelSelected ? theme.fg('accent', '› ') : '  ',
-      theme.fg(cancelSelected ? 'accent' : 'muted', '取消问卷（不提交任何答案）'),
+      theme.fg(cancelSelected ? 'accent' : 'muted', '取消并丢弃草稿'),
     )
   }
 
@@ -681,28 +674,17 @@ function createQuestionnaireComponent(
   }
 
   function navHints(): string {
-    const parts: string[] = []
-    if (state.tab === state.questions.length) {
-      parts.push('↑↓ 选择操作', 'Enter 确认')
-      if (previewScrollable) parts.push('PgUp/PgDn 滚动预览')
-      parts.push('n 编辑全局备注', 'Tab/←→ 切换页签', 'Esc 取消')
-    } else {
-      const q = state.questions[state.tab]
-      if (q.multiSelect) {
-        parts.push('↑↓ 移动', '空格/Enter 勾选选项', '自定义/完成本题行按 Enter')
-      } else {
-        parts.push('↑↓ 选择', 'Enter 确认')
-      }
-      if (previewScrollable) parts.push('PgUp/PgDn 滚动预览')
-      parts.push('n 单题备注', 'Tab/←→ 切换页签', 'Esc 取消')
-    }
-    return parts.join(' · ')
+    const q = currentQuestion(state)
+    if (!q) return '题号修改 · ↑↓ 选择 · Enter 确认 · n 全局备注 · Esc 取消'
+    const select = q.multiSelect ? '数字/空格勾选 · Enter 操作' : '数字选择 · Enter 确认'
+    const clear = isAnswered(state, state.tab) ? ' · 退格清空' : ''
+    return '↑↓ 移动 · ' + select + clear + ' · Tab/←→ 切题 · n 备注 · Esc 取消'
   }
 
   function render(width: number): readonly string[] {
     const w = Math.max(1, Math.floor(width))
-    if (cached && cached.width === w) return cached.lines
-    previewScrollable = false
+    const rows = tui.terminal?.rows ?? 24
+    if (cached && cached.width === w && cached.rows === rows) return cached.lines
     previewMaxScroll = 0
     const lines: string[] = []
     const pushBlank = () => lines.push('')
@@ -711,12 +693,16 @@ function createQuestionnaireComponent(
     }
 
     lines.push(theme.fg('accent', '─'.repeat(w)))
-    renderTabs(w, lines)
-    pushBlank()
+    if (state.mode === 'nav') renderTabs(w, lines)
+    let reviewStart = -1
+    let reviewEnd = -1
     if (state.mode !== 'nav') {
       renderEditMode(w, lines, pushBlank, pushPrefixed)
     } else if (state.tab === state.questions.length) {
+      reviewStart = lines.length
       renderReview(pushBlank, pushPrefixed)
+      reviewEnd = lines.length
+      renderActions(pushPrefixed)
     } else {
       renderQuestionTab(w, lines, pushBlank, pushPrefixed)
     }
@@ -730,8 +716,20 @@ function createQuestionnaireComponent(
       pushPrefixed(' ', theme.fg('dim', navHints()))
     }
     lines.push(theme.fg('accent', '─'.repeat(w)))
+    if (reviewStart >= 0) {
+      // Keep actions and shortcuts visible when the answers exceed the terminal height.
+      const count = reviewEnd - reviewStart
+      const budget = Math.max(1, rows - (lines.length - count) - 3)
+      reviewMaxScroll = Math.max(0, count - budget)
+      reviewScroll = Math.min(reviewScroll, reviewMaxScroll)
+      reviewPage = Math.max(1, budget - 1)
+      if (reviewMaxScroll) {
+        const page = lines.slice(reviewStart + reviewScroll, reviewStart + reviewScroll + budget)
+        lines.splice(reviewStart, count, ...page, theme.fg('dim', 'PgUp/PgDn ' + (reviewScroll + 1) + '/' + count))
+      }
+    }
     const safe = lines.map((line) => (visibleWidth(line) > w ? truncateToWidth(line, w, '') : line))
-    cached = { width: w, lines: safe }
+    cached = { width: w, rows, lines: safe }
     return safe
   }
 
@@ -772,7 +770,7 @@ export function renderAskCall(args: RenderArgs, theme: Theme): Text {
 
 export function renderAskResult(
   result: RenderResultLike,
-  _options: { expanded: boolean; isPartial: boolean },
+  options: { expanded: boolean; isPartial: boolean },
   theme: Theme,
   context: { toolCallId?: string },
 ): Text {
@@ -794,7 +792,7 @@ export function renderAskResult(
   ].sort((a, b) => a - b)
   const lines: string[] = []
   for (const index of indexes) {
-    const ref = callId ? questionRef(callId, index) : `#${index + 1}`
+    const ref = callId && (options.expanded || callId.length <= 16) ? questionRef(callId, index) : `#${index + 1}`
     const answer = byIndex.get(index)
     if (!answer) {
       lines.push(

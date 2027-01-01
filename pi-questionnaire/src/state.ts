@@ -65,7 +65,7 @@ export function getAnswer(q: QuestionData, draft: QuestionDraft): AnswerValue | 
       if (label && !out.includes(label)) out.push(label)
     }
     const custom = draft.custom.trim()
-    if (custom) out.push(custom)
+    if (custom && !out.includes(custom)) out.push(custom)
     return out.length > 0 ? out : undefined
   }
   if (draft.choice !== null) {
@@ -265,14 +265,7 @@ export function buildSubmitDetails(state: QuestionnaireState): QuestionnaireDeta
 }
 
 export function buildCancelDetails(state: QuestionnaireState): QuestionnaireDetails {
-  const globalNote = state.globalNote.trim()
-  return {
-    status: 'cancelled',
-    answers: [],
-    unanswered: state.questions.map((_, i) => i),
-    ...(globalNote ? { globalNote } : {}),
-    cancelled: true,
-  }
+  return buildAbortedDetails(state.questions)
 }
 
 export function allUnanswered(questions: readonly QuestionData[]): number[] {

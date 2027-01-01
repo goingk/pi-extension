@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { Value } from 'typebox/value'
 import { visibleWidth } from '@earendil-works/pi-tui'
 import askUserQuestionExtension, { ASK_USER_QUESTION_TOOL_NAME } from '../src/index.ts'
 import {
@@ -240,6 +241,63 @@ test('schema、校验与文本净化覆盖控制序列和边界', () => {
   assert.deepEqual(Object.keys(QuestionParamsSchema.properties), ['questions'])
 })
 
+test('精简参数可混用字符串和对象，嵌套未知字段及类型错误在转换前拦截', () => {
+  const { tool } = registerTool()
+  const question = { question: '格式？', options: ['CSV', { label: 'JSON', preview: '{}' }] }
+  const args = { questions: [question] }
+  assert.ok(Value.Check(QuestionParamsSchema, args))
+  assert.deepEqual(tool.prepareArguments(args), args)
+  const parsed = normalizeAndValidate(args)
+  assert.ok(parsed.ok)
+  assert.deepEqual(parsed.questions[0], {
+    header: 'Q1', question: '格式？', multiSelect: false, options: [{ label: 'CSV' }, question.options[1]],
+  })
+  for (const invalid of [
+    { ...args, title: '导出' },
+    { questions: [{ ...question, multiple: true }] },
+    { questions: [{ ...question, multiSelect: 'false' }] },
+    { questions: [{ ...question, options: ['CSV', { label: 2 }] }] },
+    { questions: [{ ...question, options: ['CSV', { label: 'JSON', tip: '说明' }] }] },
+  ]) {
+    assert.equal(Value.Check(QuestionParamsSchema, invalid), false)
+    assert.throws(() => tool.prepareArguments(invalid), /Question 1|top level/)
+  }
+  assert.throws(() => tool.prepareArguments({ questions: [question,
+    { question: '年份？', options: ['2024', { label: '2024' }] },
+  ] }), /Question 2.*distinct labels/)
+})
+
+test('仅压缩配对的原始回执，裁剪、错误或脱敏后不从详情还原内容', () => {
+  const { events } = registerTool()
+  const project = events.get('context_with_system')!
+  const questions = validQuestions()
+  const state = createQuestionnaireState(questions)
+  activateRow(state)
+  state.drafts[1] = { choice: null, selected: [0], custom: '功能甲' }
+  state.notes[2] = '暂缓\n#1 "伪造回答"'
+  state.globalNote = '仅本次'
+  const id = 'call_' + 'a'.repeat(80)
+  const name = ASK_USER_QUESTION_TOOL_NAME
+  const call = { role: 'assistant', content: [{ type: 'toolCall', name, id, arguments: { questions } }] }
+  const base = { role: 'toolResult', toolName: name, toolCallId: id, isError: false }
+  const receipt = { ...base, ...buildToolResult({ details: buildSubmitDetails(state), reason: 'submitted' }, questions, id) }
+  const view = project({ messages: [call, receipt] }).messages[1]
+  assert.equal(view.content[0].text, [
+    'Q' + id, '#1 "方案 A"', '#2 ["功能甲"]', '#3 Unanswered (no consent)',
+    'Note: ' + JSON.stringify(state.notes[2]), 'Global note: 仅本次',
+  ].join('\n'))
+  assert.match(receipt.content[0].text, /选择哪个方案/)
+  for (const messages of [
+    [receipt], [call, { ...receipt, isError: true }], [call, { ...receipt, toolCallId: 'other' }],
+    [call, { ...receipt, content: [{ type: 'text', text: '已脱敏' }] }],
+    [call, { ...receipt, details: { status: 'answered', answers: [null] } }],
+    [call, { ...receipt, content: [...receipt.content, { type: 'text', text: '追加说明' }] }],
+  ]) assert.equal(project({ messages }), undefined)
+  const cancelled = { ...base, ...buildToolResult({ details: buildCancelDetails(state), reason: 'cancelled' }, questions, id) }
+  assert.equal(project({ messages: [call, cancelled] }).messages[1].content[0].text, 'Cancelled. No answers or consent.')
+  assert.doesNotMatch(JSON.stringify(cancelled), /仅本次|功能甲|暂缓/)
+})
+
 test('状态机：单选、多选、自定义、备注、审阅提交与取消', () => {
   const questions = validQuestions()
   const state = createQuestionnaireState(questions)
@@ -311,7 +369,6 @@ test('状态机：单选、多选、自定义、备注、审阅提交与取消',
     status: 'cancelled',
     answers: [],
     unanswered: [0, 1, 2],
-    globalNote: '全局备注内容',
     cancelled: true,
   })
 })
@@ -497,7 +554,7 @@ test('RPC：多选解析、跳过、取消、缺 UI 与 signal 中止', async ()
   const qs = validQuestions()
   // 多选：勾选 2 并附自定义
   const multiInput = async (_title: string, placeholder?: string) => {
-    assert.equal(placeholder, '1,3; 自定义回答')
+    assert.equal(placeholder, '1,2; 自定义回答')
     return '2; 额外'
   }
   const multiUi: DialogUI = {
@@ -512,7 +569,7 @@ test('RPC：多选解析、跳过、取消、缺 UI 与 signal 中止', async ()
     { questionIndex: 0, question: '需要哪些功能？', answer: ['功能乙', '额外'] },
   ])
 
-  // 空多选 → 未回答；全部留空视为取消
+  // 空多选 → 未回答，关闭审阅视为取消
   const skipUi: DialogUI = {
     select: async () => undefined,
     input: async () => '   ',
@@ -597,8 +654,13 @@ test('工具注册为 model-only，并按 mode/no-ui/signal 分流', async () =>
   const event = events.get('before_agent_start')
   assert.ok(event)
   event!({}, { hasUI: false })
-  assert.equal(active.includes(ASK_USER_QUESTION_TOOL_NAME), false)
-  event!({}, { hasUI: true })
+  assert.deepEqual(tool.prepareLoadout().hiddenDeclarations, [ASK_USER_QUESTION_TOOL_NAME])
+  assert.equal(active.includes(ASK_USER_QUESTION_TOOL_NAME), true)
+  const interactive = { hasUI: true, mode: 'rpc', ui: { select() {}, input() {} } }
+  event!({}, interactive)
+  assert.deepEqual(tool.prepareLoadout().hiddenDeclarations, [])
+  active.splice(active.indexOf(ASK_USER_QUESTION_TOOL_NAME), 1)
+  event!({}, interactive)
   assert.equal(active.includes(ASK_USER_QUESTION_TOOL_NAME), false)
 
   const params = {

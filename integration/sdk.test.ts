@@ -139,6 +139,37 @@ async function createFixture(
   await bind(first.session)
   return { runtime, requests, notes, errors }
 }
+test('Pi questionnaire rejects coerced values, projects paired answers and keeps complete session receipts', async (t) => {
+  const name = 'ask_user_question'
+  const question = { question: '文件格式？', options: ['CSV', { label: 'JSON', description: '保留类型' }] }
+  const picks = ['2', '暂不回答', '提交回答']
+  const { runtime, requests, errors } = await createFixture(
+    [questionnaire],
+    (_, i) => [
+      { ...tool(name, { questions: [{ ...question, multiSelect: 'false' }] }), id: 'bad-input' },
+      tool(name, { questions: [question, { question: '排序？', options: ['升序', '降序'] }] }),
+      answer,
+    ][i],
+    [], [], undefined, [], { select: async () => picks.shift() },
+  )
+  t.after(() => runtime.session.dispose())
+  await runtime.session.prompt('确认导出设置')
+  assert.deepEqual(errors, [])
+  assert.equal(requests.length, 3)
+  const declaration = getCurrentTools(requests[0].context.messages).find(t => t.name === name)
+  assert.ok(declaration)
+  const { description, parameters } = declaration
+  assert.ok(JSON.stringify({ name, description, parameters }).length <= 900)
+  const results = requests[2].context.messages.filter(m => m.role === 'toolResult')
+  assert.equal(results[0].isError, true)
+  assert.match(results[0].content[0].text, /boolean multiSelect/)
+  assert.equal(results[1].content[0].text, 'Qfixture-' + name + '\n#1 "JSON"\n#2 Unanswered (no consent)')
+  const saved = runtime.session.messages.findLast(m => m.role === 'toolResult')
+  assert.match(saved.content[0].text, /文件格式？\nAnswer: "JSON"/)
+  assert.match(saved.content[0].text, /排序？\nUnanswered/)
+  assert.deepEqual(saved.details.unanswered, [1])
+})
+
 test('Pi AgentSessionRuntime actually handles read-only tools, approved state and /plan fresh', async (t) => {
   const { runtime, requests, errors } = await createFixture(
     [planMode, questionnaire],

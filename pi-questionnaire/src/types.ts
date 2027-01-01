@@ -9,38 +9,29 @@ export const MAX_LABEL_LENGTH = 60
 export const CUSTOM_OPTION_LABEL = '自定义回答…'
 export const RESERVED_LABELS = ['Other', 'Type something.', 'Next', CUSTOM_OPTION_LABEL] as const
 
-export const OptionSchema = Type.Object({
-  label: Type.String({
-    maxLength: MAX_LABEL_LENGTH,
-    description: 'Unique label. Omit Other, Type something., Next and custom input labels.',
-  }),
-  description: Type.Optional(Type.String({ description: 'Meaning or trade-off.' })),
-  preview: Type.Optional(
-    Type.String({ description: 'Markdown on focus.' }),
-  ),
-})
+const label = Type.String({ maxLength: MAX_LABEL_LENGTH })
+export const OptionSchema = Type.Union([label, Type.Object({
+  label,
+  description: Type.Optional(Type.String()),
+  preview: Type.Optional(Type.String()),
+}, { additionalProperties: false })])
 
 export const QuestionSchema = Type.Object({
-  question: Type.String({ description: 'Full question.' }),
-  header: Type.String({
-    maxLength: MAX_HEADER_LENGTH,
-    description: 'Short tab title.',
-  }),
+  question: Type.String(),
+  header: Type.Optional(Type.String({ maxLength: MAX_HEADER_LENGTH })),
   options: Type.Array(OptionSchema, {
     minItems: MIN_OPTIONS,
     maxItems: MAX_OPTIONS,
-    description: 'Distinct choices.',
   }),
-  multiSelect: Type.Optional(Type.Boolean({ description: 'Allow multiple choices. Default false.' })),
-})
+  multiSelect: Type.Optional(Type.Boolean()),
+}, { additionalProperties: false })
 
 export const QuestionParamsSchema = Type.Object({
   questions: Type.Array(QuestionSchema, {
     minItems: 1,
     maxItems: MAX_QUESTIONS,
-    description: 'In display order.',
   }),
-})
+}, { additionalProperties: false })
 
 export type QuestionParams = Static<typeof QuestionParamsSchema>
 
@@ -88,6 +79,8 @@ export interface ExecutionOutcome {
 }
 
 export type QuestionnaireError =
+  | 'invalid_root'
+  | 'invalid_field'
   | 'no_questions'
   | 'too_many_questions'
   | 'duplicate_question'
@@ -167,6 +160,24 @@ function fail(
   return { ok: false, error, message, questions }
 }
 
+export function validationHint(error: QuestionnaireError, index: number): string {
+  if (error === 'invalid_root') return 'Only questions is allowed at the top level.'
+  if (error === 'no_questions' || error === 'too_many_questions') return 'Use 1-4 questions.'
+  const hints = {
+    invalid_field: 'Use question, options, optional header and boolean multiSelect.',
+    duplicate_question: 'Remove the duplicate question.',
+    empty_question: 'Supply question text.',
+    empty_options: 'Use 2-4 choices.',
+    too_many_options: 'Use 2-4 choices.',
+    invalid_option: 'Use strings or {label, description?, preview?} with nonempty labels.',
+    reserved_label: 'Remove Other, Next and custom input placeholders.',
+    duplicate_option_label: 'Use distinct labels.',
+    header_too_long: 'Omit header or use at most 16 characters.',
+    label_too_long: 'Keep labels within 60 characters. Put details in description.',
+  }
+  return `Question ${index + 1}. ${hints[error]}`
+}
+
 /** 清洗并校验工具参数；不信任直接调用 execute 时传入的对象。 */
 export function normalizeAndValidate(raw: unknown): ValidationResult {
   const input = raw && typeof raw === 'object' ? (raw as { questions?: unknown }) : {}
@@ -174,6 +185,8 @@ export function normalizeAndValidate(raw: unknown): ValidationResult {
   if (rawQuestions.length === 0) return fail('no_questions', '问题列表不能为空（至少需要 1 题）')
   if (rawQuestions.length > MAX_QUESTIONS)
     return fail('too_many_questions', `一次最多询问 ${MAX_QUESTIONS} 题`)
+  if (Object.keys(input).some(key => key !== 'questions'))
+    return fail('invalid_root', '顶层只接受 questions 数组')
 
   const questions: QuestionData[] = []
   for (let i = 0; i < rawQuestions.length; i++) {
@@ -182,6 +195,10 @@ export function normalizeAndValidate(raw: unknown): ValidationResult {
       return fail('empty_question', `第 ${i + 1} 题格式无效`, questions)
     }
     const q = rawQ as { question?: unknown; header?: unknown; options?: unknown; multiSelect?: unknown }
+    if (Object.keys(q).some(k => !Object.hasOwn(QuestionSchema.properties, k)) ||
+        (q.multiSelect !== undefined && typeof q.multiSelect !== 'boolean') ||
+        (q.header !== undefined && typeof q.header !== 'string'))
+      return fail('invalid_field', `请检查第 ${i + 1} 题的字段名和类型，multiSelect 须为布尔值`, questions)
     const question = sanitizeMultiline(q.question)
     if (!question) return fail('empty_question', `第 ${i + 1} 题的问题文本不能为空`, questions)
     const header = sanitizeInline(q.header) || `Q${i + 1}`
@@ -202,11 +219,15 @@ export function normalizeAndValidate(raw: unknown): ValidationResult {
     const options: NormalizedOption[] = []
     const labels: string[] = []
     for (let j = 0; j < q.options.length; j++) {
-      const rawO = q.options[j]
+      const rawO = typeof q.options[j] === 'string' ? { label: q.options[j] } : q.options[j]
       if (!rawO || typeof rawO !== 'object') {
         return fail('invalid_option', `第 ${i + 1} 题的第 ${j + 1} 个选项格式无效`, questions)
       }
       const o = rawO as { label?: unknown; description?: unknown; preview?: unknown }
+      if (Object.keys(o).some(key => !['label', 'description', 'preview'].includes(key)) ||
+          (o.description !== undefined && typeof o.description !== 'string') ||
+          (o.preview !== undefined && typeof o.preview !== 'string'))
+        return fail('invalid_option', `请检查第 ${i + 1} 题第 ${j + 1} 个选项的字段名和类型`, questions)
       const label = sanitizeInline(o.label)
       if (!label) return fail('invalid_option', `第 ${i + 1} 题的第 ${j + 1} 个选项缺少标签`, questions)
       if (charLength(label) > MAX_LABEL_LENGTH) {

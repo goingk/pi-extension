@@ -284,8 +284,14 @@ export class Manager {
     this.schedule()
     this.changed()
   }
-  hasRecoverable() {
-    return this.items().some(t => recoverable(current(t)))
+  controls() {
+    const rounds = this.items().map(current)
+    return new Map([
+      ['wait_agent', rounds.length > 0],
+      ['followup_agent', rounds.some(r => ['queued', 'running', 'completed'].includes(r.state))],
+      ['stop_agent', rounds.some(r => ['queued', 'running', 'paused', 'interrupted'].includes(r.state))],
+      ['resume_agent', rounds.some(recoverable)],
+    ])
   }
   roleChoices() {
     return readRoles(this.root).roles.map(({ name, description }) => ({ name, description: brief(description) }))
@@ -604,8 +610,6 @@ export class Manager {
     for (const t of tasks) {
       const r = current(t)
       const job = this.active.get(t.id)
-      if (intent === 'stop')
-        for (const round of t.rounds) if (round.notice === 'pending') round.notice = 'silent'
       if (job && job.intent !== 'stop') {
         job.intent = intent
         job.accepting = false
@@ -632,7 +636,12 @@ export class Manager {
     return ticket(current(t))
   }
   stopAll() {
-    if (!this.closed && !this.switching) this.cancel(this.items(), 'stop')
+    if (this.closed || this.switching) return
+    // Explicit parent abort must not wake it again with an already pending report.
+    const tasks = this.items()
+    for (const task of tasks)
+      for (const r of task.rounds) if (r.notice === 'pending') r.notice = 'silent'
+    this.cancel(tasks, 'stop')
   }
   private pending() {
     return this.items().flatMap((t) =>

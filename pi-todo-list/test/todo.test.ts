@@ -150,6 +150,21 @@ test('新增关联保留已有来源的变化提示，解绑再关联按新基�
   }
 })
 
+test('批量完成共享来源的任务时只回显一次相同提示，界面保留每项提示', async () => {
+  const { pi, ctx, a, publish } = linkedPair()
+  const tools: any[] = []
+  pi.registerTool = (tool: any) => tools.push(tool)
+  registerTools(pi)
+  const ids = ['X', 'Y']
+  applyChanges(pi, ctx, { changes: ids.map(id => ({ op: 'add', id, title: id, refs: [a] })) })
+  publish(2)
+  const changes = ids.map(id => ({ id, status: 'completed' }))
+  const output = await tools.find(t => t.name === 'todo_status').execute('batch', { changes }, undefined, undefined, ctx)
+  const receipt = JSON.parse(output.content[0].text)
+  assert.equal(receipt.warnings.filter((w: string) => w === 'Changed ' + a).length, 1)
+  assert.ok(output.details.applied.every((r: any) => r.warning.includes('Changed ' + a)))
+})
+
 test('归档后新增同名任务，完成回执只提示原清单的来源', () => {
   const { pi, ctx, a, b, publish } = linkedPair()
   const { version } = applyChanges(pi, ctx, { changes: [

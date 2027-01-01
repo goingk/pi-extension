@@ -1,3 +1,4 @@
+import { getCurrentTools } from '@earendil-works/pi-ai'
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { matchesKey, Key } from '@earendil-works/pi-tui'
 import { Type } from 'typebox'
@@ -11,9 +12,37 @@ import { reason } from './store.ts'
 function output<T>(details: T) {
   return { content: [{ type: 'text' as const, text: JSON.stringify(details) }], details }
 }
-const id = Type.String({ minLength: 1, description: 'Subtask ID.' })
-const message = Type.String({ minLength: 1, description: 'Follow-up instructions.' })
+const id = Type.String({ minLength: 1 })
+const message = Type.String({ minLength: 1 })
 const strict = { additionalProperties: false }
+
+// Rebuild from the visible transcript on every request. After compaction the
+// remaining copy of a report must stand on its own, regardless of delivery order.
+function reportProjection() {
+  const seen = new Set<string>()
+  return (text: string, automatic: boolean) => {
+    const start = automatic ? text.indexOf('\n') + 1 : 0
+    try {
+      const data = JSON.parse(text.slice(start))
+      const rows = automatic ? data : data.results
+      if (!Array.isArray(rows)) return text
+      let changed = false
+      for (const row of rows) {
+        const field = automatic ? 'report' : row.error !== undefined ? 'error' : 'result'
+        const body = row[field]
+        if (!row.id || !row.run || typeof body !== 'string' || body.length <= 160) continue
+        const key = JSON.stringify([row.id, row.run, row.state, row.truncated, body])
+        if (seen.has(key)) {
+          row[field] = '[Same report as above for this id/run]'
+          changed = true
+        } else seen.add(key)
+      }
+      return changed ? text.slice(0, start) + JSON.stringify(data) : text
+    } catch {
+      return text
+    }
+  }
+}
 
 export default function subagents(pi: ExtensionAPI) {
   registerSource(pi, '')
@@ -22,6 +51,7 @@ export default function subagents(pi: ExtensionAPI) {
   let unsubscribe: (() => void) | undefined
   let explicit = false
   let candidate: AbortSignal | undefined
+  let loadout: { hiddenTools: string[] } | undefined
   const get = () => {
     if (!manager) throw new Error(error)
     return manager
@@ -80,6 +110,7 @@ export default function subagents(pi: ExtensionAPI) {
       return await manager.boundary(ctx.signal)
   })
   pi.on('agent_settled', (event) => {
+    loadout = undefined
     if (event.aborted && explicit) manager?.stopAll()
     explicit = false
     candidate = undefined
@@ -111,21 +142,35 @@ export default function subagents(pi: ExtensionAPI) {
     })
     event.reply(Object.fromEntries(entries))
   })
+  // Pi updates hiddenTools after before_agent_start and filters declarations after projection.
+  pi.on('before_agent_start', event => { loadout = event.systemPromptOptions })
   // Project only existing declarations. Do not enable tools excluded by the host or Plan.
   // Recompute on each model request, including continuations after a subtask fails.
   pi.on('context_with_system', ({ messages }) => {
     if (!manager) return
-    const showResume = manager.hasRecoverable()
+    const controls = manager.controls()
+    const hintWait = controls.get('wait_agent') === false && !loadout?.hiddenTools.includes('wait_agent') &&
+      getCurrentTools(messages).some(t => t.name === 'wait_agent')
+    const project = reportProjection()
     const roles = manager.roleChoices()
     const role = roles.length ? Type.Enum(roles.map(r => r.name), {
       description: roles.map(r => r.name + ': ' + r.description).join('\n'),
     }) : undefined
     return { messages: messages.map(m => {
+      if (m.role === 'custom' && m.customType === 'pi-subagents/result' && typeof m.content === 'string')
+        return { ...m, content: project(m.content, true) }
+      if (m.role === 'toolResult' && m.toolName === 'wait_agent' && !m.isError &&
+          m.content.length === 1 && m.content[0].type === 'text') {
+        const part = m.content[0]
+        return { ...m, content: [{ ...part, text: project(part.text, false) }] }
+      }
       if (m.role !== 'system' || (!m.toolsAdded && !m.toolsRemoved)) return m
       const { toolsAdded, toolsRemoved, ...rest } = m
-      const keep = (t: { name: string }) => showResume || t.name !== 'resume_agent'
+      const keep = (t: { name: string }) => controls.get(t.name) !== false
       const added = toolsAdded?.filter(keep).map(t => {
-        if (t.name !== 'spawn_agent' || !role || !('properties' in t.parameters) ||
+        if (t.name !== 'spawn_agent') return t
+        if (hintWait) t = { ...t, description: t.description + ' If enabled, wait_agent appears after dispatch.' }
+        if (!role || !('properties' in t.parameters) ||
             !t.parameters.properties || typeof t.parameters.properties !== 'object') return t
         return { ...t, parameters: { ...t.parameters, properties: { ...t.parameters.properties, role } } }
       })
@@ -137,12 +182,12 @@ export default function subagents(pi: ExtensionAPI) {
   register({
     name: 'spawn_agent',
     label: '派发子任务',
-    description: 'Start a role asynchronously. It shares the working directory but has no parent history. Returns id and run. Reports arrive automatically.',
+    description: 'Delegate asynchronously (shared cwd, no parent history). Returns id/run. Reports arrive automatically.',
     parameters: Type.Object(
       {
         role: Type.String({ minLength: 1, description: 'Exact configured role name.' }),
-        task: Type.String({ minLength: 1, description: 'Self-contained task, context and expected result.' }),
-        refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: 'Work references copied unchanged for versioned handoff.' })),
+        task: Type.String({ minLength: 1, description: 'Include scope, context and expected result.' }),
+        refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: 'Copy work refs verbatim.' })),
       },
       strict,
     ),
@@ -154,9 +199,9 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'list_agents',
     label: '查看子任务',
     description:
-      'List role and task summaries with limits, or get a full report by id and optional run.',
+      'List roles, limits and tasks. Pass id for full report.',
     parameters: Type.Object(
-      { id: Type.Optional(id), run: Type.Optional(Type.Integer({ minimum: 1, description: 'Run number for id. Defaults to latest.' })) },
+      { id: Type.Optional(id), run: Type.Optional(Type.Integer({ minimum: 1, description: 'Requires id. Default latest.' })) },
       strict,
     ),
     async execute(_, p) {
@@ -167,7 +212,7 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'followup_agent',
     label: '补充子任务',
     description:
-      'Add instructions to a queued or running task, or continue a completed task with its history. Queued does not mean processed.',
+      'Message queued/running tasks or continue completed ones with history. Queued means pending.',
     parameters: Type.Object({ id, message }, strict),
     async execute(_, p) {
       return output(await get().send(p.id, p.message))
@@ -177,12 +222,12 @@ export default function subagents(pi: ExtensionAPI) {
     name: 'wait_agent',
     label: '等待子任务',
     description:
-      'Wait for current runs. Reports over 4000 characters are truncated. Cancelling the wait leaves tasks running.',
+      'Wait for current runs (4000 chars/report). Cancellation leaves tasks running.',
     parameters: Type.Object(
       {
-        ids: Type.Array(id, { minItems: 1, description: 'Subtasks to wait for.' }),
-        mode: Type.Optional(Type.Union([Type.Literal('any'), Type.Literal('all')], { description: 'Return after any (default) or all finish.' })),
-        timeout: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, description: 'Wait limit in milliseconds. Omit for no limit.' })),
+        ids: Type.Array(id, { minItems: 1 }),
+        mode: Type.Optional(Type.Enum(['any', 'all'] as const, { description: 'Default any.' })),
+        timeout: Type.Optional(Type.Integer({ minimum: 0, maximum: 2147483647, description: 'Milliseconds. Default unlimited.' })),
       },
       strict,
     ),

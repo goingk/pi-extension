@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent'
 
 // Document plans have their own session entries. Never infer a document from a structured plan.
@@ -24,11 +24,13 @@ type Ctx = Pick<ExtensionContext, 'sessionManager'>
 export const writable = (p?: Plan) => p?.status === 'planning' || p?.status === 'ready'
 export const locked = (p?: Plan) => writable(p) || p?.status === 'handoff' || p?.status === 'saved'
 
+const newDraftId = () => randomBytes(16).toString('base64url')
+
 export function begin(ctx: Ctx): Plan {
   return {
     planId: randomUUID(),
     owner: ctx.sessionManager.getSessionId(),
-    draftId: randomUUID(),
+    draftId: newDraftId(),
     revision: 1,
     approvalId: '',
     approved: false,
@@ -39,6 +41,7 @@ export function begin(ctx: Ctx): Plan {
 }
 
 export function revise(plan: Plan): Plan {
+  const draftId = newDraftId()
   return {
     ...plan,
     status: 'planning',
@@ -47,7 +50,8 @@ export function revise(plan: Plan): Plan {
     handoff: undefined,
     previous: plan.approvalId || plan.previous,
     revision: plan.revision + Number(plan.approved),
-    draftId: randomUUID(),
+    draftId,
+    manualDraft: plan.manualDraft === plan.draftId ? draftId : plan.manualDraft,
   }
 }
 
@@ -103,7 +107,7 @@ export function updateDraft(p: Plan, input: DraftInput): Plan {
   checkBody(body)
   return {
     ...p,
-    draftId: randomUUID(),
+    draftId: newDraftId(),
     status: input.status === 'ready' ? 'ready' : 'planning',
     title: titleOf(body),
     body,

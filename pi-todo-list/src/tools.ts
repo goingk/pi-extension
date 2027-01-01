@@ -11,6 +11,7 @@ import type { ReadOptions, ReadSummary, TaskChange, TaskSummary, UpdateInput, Up
 
 const str = T.String()
 const opt = T.Optional
+const batch = { minItems: 1, maxItems: 100 }
 const strict = { additionalProperties: false }
 const workRef = T.String({ pattern: '^work:' })
 const detail = T.Object({
@@ -29,7 +30,7 @@ const task = T.Object({
   ...links, detail: opt(detail),
 }, strict)
 const createParams = T.Object({
-  tasks: T.Array(task, { minItems: 1, maxItems: 100 }),
+  tasks: T.Array(task, batch),
 }, strict)
 const change = T.Union([
   T.Object({
@@ -51,12 +52,12 @@ const statusChange = T.Object({
 }, strict)
 const statusParams = T.Object({
   ...T.Partial(statusChange).properties,
-  changes: opt(T.Array(statusChange, { minItems: 1, maxItems: 100 })),
+  changes: opt(T.Array(statusChange, batch)),
   version: opt(T.Integer({ description: 'Required to replace or clear prior evidence.' })),
 }, { ...strict, minProperties: 1 })
 const editParams = T.Object({
   version: T.Integer(),
-  changes: T.Array(change, { minItems: 1 }),
+  changes: T.Array(change, batch),
 }, strict)
 
 // Check raw JSON before Pi coerces arguments. Direct callers also use these guards.
@@ -126,6 +127,7 @@ function prepareEdit(args: any) {
   if (!Array.isArray(args?.changes))
     throw Error('Missing changes\n' + (args?.status !== undefined ? statusUsage : 'Supply a non-empty changes array. Use todo_list({}) for existing IDs.'))
   if (!Value.Check(editParams, args)) {
+    if (args.changes.length > batch.maxItems) throw Error('Change limit 100')
     const i = args.changes.findIndex((r: unknown) => !Value.Check(change, r))
     if (i < 0 && args.version === undefined && args.changes.length)
       recover(Error('Missing version'))
@@ -158,11 +160,11 @@ function prepareEdit(args: any) {
 }
 
 const descriptions = {
-  todo_list: 'Find task IDs or check progress. Known IDs need no list lookup. todo_get also returns version.',
-  todo_get: 'Get task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to check the link. Local section "all" includes details and evidence. After writes use applied and version. Reread only on request or for missing data.',
-  todo_status: 'Set {id,status} directly or atomic changes in order. reason only for blocked. For completed omit evidence unless given an explicit result to record. Reopen with pending before edits. Finish children first.',
-  todo_create: 'Create or append pending tasks in order (atomic). Keep id separate from title. Put parents and prerequisites first. dependsOn uses local IDs.',
-  todo_edit: 'Patch by id or remove with op=remove (atomic). Replace each supplied detail section with its full string array; [] clears it. Omit unchanged fields.',
+  todo_list: 'IDs, progress and version. Skip for known IDs.',
+  todo_get: 'Task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to verify link. Local section="all" includes details and evidence. Use applied/version after writes. Reread only on request or for missing data.',
+  todo_status: '{id,status} or ordered atomic changes. reason only if blocked. For completed omit evidence unless given an explicit result. Finish children first. Reopen via pending before edits.',
+  todo_create: 'Create/append pending tasks atomically. Separate id and title. Put parents and local dependsOn targets first.',
+  todo_edit: 'Atomic patch by id or op=remove. Omit unchanged fields. Replace whole detail sections, [] clears.',
 }
 const info = {
   todo_list: '查看当前待办清单和进度',
@@ -206,8 +208,8 @@ function taskRow({ id, title, status, goal, parentId, dependsOn, blockReason, ta
 
 function modelTask(item: TaskSummary, showResults: boolean) {
   const { ref, refs, participants, warnings, detail, evidence, report } = item
-  // sources[].changed already identifies these refs on a targeted read.
-  const notices = warnings?.filter(w => !w.startsWith('Changed '))
+  // The corresponding source row already reports these flags and the full work ref.
+  const notices = warnings?.filter(w => !/^(Changed|Offline snapshot|Unavailable) /.test(w))
   return {
     ...taskRow(item), selfRef: ref,
     detail: detail && { counts: detail.counts },
@@ -273,7 +275,7 @@ function recover(error: unknown, current?: string): never {
   else if (/Detail requires id|Unknown section/.test(message))
     tip = 'Use todo_list({}) for IDs, then todo_get({id:"...", section:"all"}) or pass a linked ref.'
   else if (/Missing version|Stale version/.test(message))
-    tip = 'No changes saved. Check the targets and retry with version at the top level.' + (current ? '\n' + current : '')
+    tip = 'Check the targets and retry with version at the top level.' + (current ? '\n' + current : '')
   else if (/Item not found|detail item/i.test(message))
     tip = 'Use todo_get({id:"...", section:"all"}) to check the current sections.'
   else if (/No (active )?list/i.test(message))
@@ -282,10 +284,16 @@ function recover(error: unknown, current?: string): never {
     tip = 'Use todo_list({}) for current task IDs and titles.'
   else if (/Reopen before editing|Cancel before removing/.test(message)) {
     const status = message.includes('Reopen before editing') ? 'pending' : 'cancelled'
-    tip = 'No changes saved. Use todo_status({id,status:"' + status + '"}) and retry with its version.'
+    tip = 'Use todo_status({id,status:"' + status + '"}) and retry with its version.'
   }
-  else if (/^Change /.test(message))
-    tip = 'No changes saved. Check todo_get({id:"..."}) or todo_list({}) and retry.'
+  else if (/Incomplete dependencies for/.test(message))
+    tip = 'Complete the listed prerequisites first.'
+  else if (/Open subtasks for|Close subtasks before cancelling/.test(message))
+    tip = 'Complete or cancel the listed subtasks first.'
+  else if (/Unblock or reopen|Reopen before (completing|cancelling)|Reopen parent|Cannot start:|Cannot block closed task|(?:Cancelled|Blocked|Completed) parent:/.test(message))
+    tip = 'Set the indicated task to pending with todo_status first.'
+  if (/^Change \d+|Missing version|Stale version/.test(message))
+    tip = 'No changes saved.' + (tip ? ' ' + tip : '')
   if (tip) error.message += '\n' + tip
   throw error
 }
@@ -378,10 +386,11 @@ async function write(
   }
   const applied = details.applied.map((result, i) => {
     if (result.op === 'update') result.op = 'patch'
-    const { op, warning, detailItemIds, ...row } = result
+    const { op, warning, detailItemIds, result: outcome, ...row } = result
     const entry = input.changes[i]
     return {
       op: kind === 'status' ? undefined : op, ...row,
+      ...(op === 'patch' && { result: outcome }),
       ...(entry.op === 'update' && entry.detail && { replacedSections: Object.keys(entry.detail) }),
       ...receiptPreview('evidence', entry.op === 'complete' ? entry.evidence : undefined),
     }
@@ -398,7 +407,7 @@ async function write(
     ? 'To complete ' + reopenedWithEvidence.join(', ') + ' again, pass top-level version. Omitting evidence clears the prior result.'
     : undefined
   const receipt = {
-    ok, version, applied: rows, compact: compact || undefined, warnings, message,
+    ok, version, applied: rows, compact: compact || undefined, warnings: warnings && [...new Set(warnings)], message,
     progress: { total, completed: counts.completed },
   }
   return { content: [{ type: 'text' as const, text: JSON.stringify(receipt) }], details }
@@ -410,11 +419,12 @@ const renderRead: ToolDefinition['renderResult'] = ({ details, content }, _, _th
 const renderWrite: ToolDefinition['renderResult'] = ({ details, content }, _, _theme, ctx) =>
   ctx?.isError || !details ? failure(content) : new Text(renderUpdateText(details as UpdateResult), 0, 0)
 
-export function registerTools(pi: ExtensionAPI): void {
+export function registerTools(pi: ExtensionAPI) {
   // Pi fills hiddenTools after before_agent_start. Skip known denials up front.
   let loadout: { hiddenTools: string[] } | undefined
   pi.on?.('before_agent_start', event => { loadout = event.systemPromptOptions })
-  pi.on?.('agent_end', () => { loadout = undefined })
+  // Automatic continuations reuse this prompt's permissions after agent_end.
+  pi.on?.('agent_settled', () => { loadout = undefined })
   const available = (name: string) => !loadout?.hiddenTools?.includes(name) && !!pi.getActiveTools?.().includes(name)
   const canGet = () => available('todo_get')
 
@@ -495,4 +505,5 @@ export function registerTools(pi: ExtensionAPI): void {
     renderResult: renderWrite,
   })
   registerInfo(pi)
+  return available
 }

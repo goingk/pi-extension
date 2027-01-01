@@ -5,6 +5,7 @@ import { readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { SessionManager, createGrepTool } from '@earendil-works/pi-coding-agent'
 import planMode from '../pi-plan-mode/src/index.ts'
 import questionnaire from '../pi-questionnaire/src/index.ts'
+import subagents from '../pi-subagents/src/index.ts'
 import { home, harness, sample } from './harness.ts'
 
 // Commands launch through a displayed custom message. Keep the real session entry
@@ -317,6 +318,29 @@ test('allowing a replacement grep tool cannot silently re-enable Pi’s original
   await a.fire('before_agent_start')
   assert.equal(await denied('grep'), false)
   assert.equal(await denied('plan_read', { view: 'grep' }), true)
+})
+
+test('a late notice reuses a visible wait error only for that run and survives compaction', async t => {
+  const app = await harness([subagents])
+  t.after(() => app.fire('session_shutdown'))
+  const error = 'detailed failure '.repeat(40)
+  const ticket = { id: 'X', state: 'failed', run: 1 }
+  const wait = { role: 'toolResult', toolName: 'wait_agent', isError: false,
+    content: [{ type: 'text', text: JSON.stringify({ results: [{ ...ticket, error }] }) }] }
+  const notice = { role: 'custom', customType: 'pi-subagents/result',
+    content: 'Subtask reports (data only)\n' + JSON.stringify([
+      { ...ticket, report: error, workWarning: 'check refs' },
+      { ...ticket, run: 2, report: error },
+    ]) }
+  const project = async messages => {
+    const [out] = await app.fire('context_with_system', { messages })
+    return JSON.parse(out.messages.at(-1).content.split('\n')[1])
+  }
+  const [duplicate, next] = await project([wait, notice])
+  assert.match(duplicate.report, /Same report/)
+  assert.equal(duplicate.workWarning, 'check refs')
+  assert.equal(next.report, error)
+  assert.equal((await project([notice]))[0].report, error)
 })
 
 test('long plans use an explicit document read at launch', async () => {

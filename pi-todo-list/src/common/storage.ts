@@ -155,12 +155,17 @@ export function saveState<T>(pi: ExtensionAPI, ctx: Ctx, key: string, data: T) {
   pi.appendEntry(key, { pw: 1, owner: ctx.sessionManager.getSessionId(), value: structuredClone(data) })
 }
 export function loadState<T>(ctx: Ctx, key: string): T | undefined {
+  return structuredClone(peekState<T>(ctx, key))
+}
+
+// Inspect a branch without cloning its archived lists on every model request.
+export function peekState<T>(ctx: Ctx, key: string): Readonly<T> | undefined {
   const entries = ctx.sessionManager.getBranch()
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
     if (e.type !== 'custom' || e.customType !== key) continue
     const x = e.data as any
-    if (x?.pw === 1) return structuredClone(x.value)
+    if (x?.pw === 1) return x.value
   }
   return undefined
 }

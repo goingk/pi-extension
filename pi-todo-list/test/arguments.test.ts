@@ -20,15 +20,15 @@ test('五工具声明保持精简，序列化后的枚举和操作字段仍受�
   registerTools({ registerTool(t: any) { tools.push(t) } } as any)
   const declarations = tools.map(({ name, description, parameters }) => JSON.stringify({ name, description, parameters }))
   const size = declarations.reduce((total, text) => total + text.length, 0)
-  assert.ok(size <= 4600, 'Tool declaration characters: ' + size)
+  assert.ok(size <= 3650, 'Tool declaration characters: ' + size)
   const schemas = new Map(declarations.map(text => {
     const { name, parameters } = JSON.parse(text)
     return [name, parameters]
   }))
   const get = schemas.get('todo_get')
-  assert.match(tools.find(t => t.name === 'todo_list').description, /known IDs.*todo_get.*version/i)
+  assert.match(tools.find(t => t.name === 'todo_list').description, /version.*known IDs/i)
   const getDescription = tools.find(t => t.name === 'todo_get').description
-  assert.match(getDescription, /selfRef.*hand[ -]?off/i)
+  assert.match(getDescription, /version.*selfRef.*hand[ -]?off/i)
   assert.doesNotMatch(declarations.join(''), /itemId|move_detail|replace_detail|add_detail|remove_detail/)
   assert.match(getDescription, /all.*evidence/i)
   assert.match(getDescription, /applied.*version.*request.*missing/i)
@@ -47,6 +47,7 @@ test('五工具声明保持精简，序列化后的枚举和操作字段仍受�
   assert.equal(Value.Check(schemas.get('todo_list'), { includeHistory: true }), false)
   assert.doesNotMatch(declarations.join(''), /verifiedVersions|reviews|re-verification|includeHistory/)
   const edit = schemas.get('todo_edit')
+  assert.equal(edit.properties.changes.maxItems, 100)
   const move = { op: 'move_detail', id: 'T1', section: 'constraints', itemId: 'C1', to: 'acceptance' }
   assert.equal(Value.Check(edit, { changes: [move] }), false)
   assert.equal(Value.Check(edit, { version: 1, changes: [move] }), false)
@@ -134,7 +135,7 @@ for (const raw of [true, false]) {
     const id = created.applied[2].id
     assert.ok(id)
     assert.match((await call('todo_get', { id, section: 'all' })).detailText, /Offline/)
-    assert.ok(created.applied.every((r: any) => r.status === 'pending' && r.op === 'add'))
+    assert.ok(created.applied.every((r: any) => r.status === 'pending' && r.op === 'add' && !('result' in r)))
     const before = await call('todo_list', {})
     const patch = { op: 'patch', id: 'P', title: 'Renamed' }
     const add = { op: 'add', title: 'Extra' }
@@ -310,7 +311,7 @@ test('状态批次按顺序校验前置，最多提交 100 项且失败时不留
   const before = await call('todo_list', {})
   const begin = { id: 'A', status: 'in_progress' }
   const deploy = { id: 'B', status: 'in_progress' }
-  await assert.rejects(call('todo_status', { changes: [begin, deploy] }), /Change 2 .*Incomplete dependencies/)
+  await assert.rejects(call('todo_status', { changes: [begin, deploy] }), /Change 2 .*Incomplete dependencies.*\nNo changes saved. Complete the listed prerequisites first/)
   await assert.rejects(call('todo_status', { changes: [begin, { ...deploy, reason: 'wait' }] }),
     /Change 2: Only blocked accepts reason/)
   const changes = [
@@ -399,6 +400,19 @@ test('已知编号时用单项版本连续移动和删除详情，回执可定�
   assert.equal(after.item.evidence, undefined)
   assert.match(after.detailText, /C1.*保持列序[\s\S]*S2.*保留前导零[\s\S]*Suggestions[\s\S]*S1.*冻结表头[\s\S]*S4.*标注单位/)
   assert.doesNotMatch(after.detailText, /S3|自动打开文件/)
+})
+
+test('关闭顺序与重开提示直接指向下一步，无需额外查询', async () => {
+  const call = createCaller()
+  await call('todo_create', { tasks: [{ id: 'P', title: 'Parent' }, { id: 'C', title: 'Child', parentId: 'P' }] })
+  const parent = { id: 'P', status: 'completed' }
+  const child = { id: 'C', status: 'completed' }
+  await assert.rejects(call('todo_status', parent), /Open subtasks for: P - C\nNo changes saved. Complete or cancel/)
+  await call('todo_status', { changes: [child, parent] })
+  const reopen = { id: 'C', status: 'pending' }
+  await assert.rejects(call('todo_status', reopen), /Reopen parent first: P\nNo changes saved. Set .*pending with todo_status/)
+  const saved = await call('todo_status', { changes: [{ id: 'P', status: 'pending' }, reopen] })
+  assert.equal(saved.progress.completed, 0)
 })
 
 test('模型索引省略空字段、示例及内部元数据，保留目标、父任务和前置', async () => {

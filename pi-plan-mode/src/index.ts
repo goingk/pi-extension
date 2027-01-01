@@ -5,13 +5,13 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import { Text } from '@earendil-works/pi-tui'
 import { writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { loadState, saveState } from './common/storage.ts'
 import { type Plan, PLAN, begin, history, revise, updateDraft, checkBody, locked, writable } from './model.ts'
 import { permissions, type Permissions } from './permissions.ts'
 import { errorZh } from './zh.ts'
-import { attachTools } from './tools.ts'
+import { attachTools, readDeclaration } from './tools.ts'
 import { review, updatePanel, type ReviewAction } from './ui.ts'
 
 const HISTORY = 'pw:mode:v2'
@@ -54,20 +54,21 @@ function panel(ctx: Ctx, p: Plan | undefined, access: Permissions) {
     p.status === 'ready' ? '/plan review  审阅与批准' : '/plan  操作菜单',
   ])
 }
-// Keep short plans inline. A partial document could silently omit a constraint.
+const digest = (body: string) => createHash('sha256').update(body, 'utf16le').digest('hex')
+const started = 'Approved plan started. Get reapproval before changing goals, constraints or acceptance criteria.\n'
+const reuse = 'Use the last full plan_write body above. If missing or incomplete, call plan_read({}) first. If unavailable, pause and notify the user.'
+
+// Persist a self-contained fallback. A partial document could silently omit a constraint.
 function launchNote(p: Plan) {
   if (p.body.length <= 2700) return p.body
-  return 'Read the complete approved Markdown with plan_read({}) before implementing. ' +
-    'If plan_read is unavailable, pause and tell the user the plan is missing.'
+  return 'Read the full plan via plan_read({}) before implementing. ' +
+    'If unavailable, pause and notify the user.'
 }
 const planningNote = 'Planning only. Investigate, discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria when relevant. Delegate only read-only research. Do not implement until the user approves and starts the plan.'
 
 function contextNote(c: Ctx, p: Plan | undefined) {
-  const message = c.sessionManager
-    .buildSessionProjection()
-    .messages.slice()
-    .reverse()
-    .find((m: any) => m.role === 'custom' && m.customType === HISTORY) as any
+  const message = c.sessionManager.buildSessionProjection().messages
+    .findLast((m: any) => m.role === 'custom' && m.customType === HISTORY) as any
   const token =
     !p || p.status === 'archived'
       ? 'off'
@@ -76,17 +77,16 @@ function contextNote(c: Ctx, p: Plan | undefined) {
   let content = 'Planning ended. Do not auto-resume prior work.'
   if (p && p.status !== 'archived') {
     if (p.status === 'running')
-      content =
-        'Approved plan started. Get reapproval before changing goals, constraints or acceptance criteria.\n' +
-        launchNote(p)
+      content = started + launchNote(p)
     else if (writable(p)) {
       content = planningNote
       if (p.manualDraft === p.draftId)
-        content += ' The user edited the plan. Read plan_read({}) before discussing or replacing it. Preserve user changes.'
+        content += ' The user edited the plan. Call plan_read({}) first and preserve edits.'
     }
     else content = 'Approved and saved. Await user start before implementing or delegating.'
   }
-  return { customType: HISTORY, display: false, details: { token }, content }
+  const bodyHash = p?.status === 'running' && p.body.length > reuse.length ? digest(p.body) : undefined
+  return { customType: HISTORY, display: false, details: { token, bodyHash }, content }
 }
 
 export default function planMode(pi: ExtensionAPI) {
@@ -98,6 +98,34 @@ export default function planMode(pi: ExtensionAPI) {
     const filtered = messages.filter(m => m.role !== 'custom' ||
       (m.customType !== 'pw:mode:v1' && m.customType !== 'pw:plan:action'))
     if (filtered.length !== messages.length) return { messages: filtered }
+  })
+  pi.on('context_with_system', ({ messages }, ctx) => {
+    // Recheck the actual visible transcript after compaction or a branch switch.
+    // Only reuse a successful, complete write identical to this approval.
+    let last: { id: string; body: string; saved: boolean } | undefined
+    let projected: typeof messages | undefined
+    let read: ReturnType<typeof readDeclaration> | undefined
+    for (const [i, m] of messages.entries()) {
+      if (m.role === 'system' && m.toolsAdded?.some(t => t.name === 'plan_read')) {
+        const declaration = read ??= readDeclaration(current(ctx), access)
+        projected ??= messages.slice()
+        projected[i] = { ...m, toolsAdded: m.toolsAdded.map(t => t.name === 'plan_read' ? { ...t, ...declaration } : t) }
+      } else if (m.role === 'assistant') {
+        for (const part of m.content) {
+          if (part.type === 'toolCall' && part.name === 'plan_write' && typeof part.arguments?.body === 'string')
+            last = { id: part.id, body: part.arguments.body, saved: false }
+        }
+      } else if (m.role === 'toolResult' && m.toolName === 'plan_write' && last?.id === m.toolCallId) {
+        last.saved = !m.isError
+      } else if (m.role === 'custom' && m.customType === HISTORY && last?.saved) {
+        const hash = (m.details as { bodyHash?: string } | undefined)?.bodyHash
+        if (hash && digest(last.body) === hash) {
+          projected ??= messages.slice()
+          projected[i] = { ...m, content: started + reuse }
+        }
+      }
+    }
+    if (projected) return { messages: projected }
   })
   pi.registerMessageRenderer?.<{ label: string }>(actionType, (message) => new Text(message.details?.label ?? '规划操作', 0, 0))
   function request(content: string, label: string) {
@@ -372,7 +400,7 @@ export default function planMode(pi: ExtensionAPI) {
         return
       }
       if (op === 'finalize' && p.status === 'planning') {
-        request('Submit for review if all questions are resolved. Otherwise list the gaps.', '检查未决问题并准备送审')
+        request('List open questions or submit for review. Omit body if unchanged.', '检查未决问题并准备送审')
         return
       }
       if (op === 'revise') {

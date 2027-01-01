@@ -16,11 +16,27 @@ const writeParams = T.Object({
   baseDraft: T.Optional(baseDraft),
   status,
 }, { ...strict, minProperties: 1 })
+const views = ['ls', 'grep', 'find'] as const
 const readParams = T.Object({
-  view: T.Optional(T.Enum(['ls', 'grep', 'find'])),
-  path: T.Optional(T.String({ description: 'Investigation root. Defaults to cwd.' })),
-  pattern: T.Optional(T.String({ description: 'Required glob for find or regex for grep.', maxLength: 600 })),
+  view: T.Optional(T.Enum([...views])),
+  path: T.Optional(T.String()),
+  pattern: T.Optional(T.String({ maxLength: 600 })),
 }, strict)
+
+// Project only the request schema. Execution always checks readParams and live permissions.
+export function readDeclaration(plan: Plan | undefined, access: Permissions) {
+  const allowed = writable(plan) ? views.filter(view => access.investigation(view)) : []
+  const read = '{} reads plan and baseDraft.'
+  if (!allowed.length) return { description: read, parameters: T.Object({}, strict) }
+  const search = allowed.filter(view => view !== 'ls').map(view => view === 'find' ? 'find (glob)' : 'grep (regex)')
+  const description = read + ' Planning views use path (default cwd).' +
+    (search.length ? ' Pattern required for ' + search.join(' and ') + '.' : '')
+  const { path, pattern } = readParams.properties
+  return {
+    description,
+    parameters: T.Object({ view: T.Optional(T.Enum(allowed)), path, ...(search.length ? { pattern } : {}) }, strict),
+  }
+}
 
 // Check raw JSON before Pi's argument coercion. Direct execution uses the same guards.
 function checked<S extends TSchema>(schema: S, args: unknown): Static<S> {
@@ -33,22 +49,40 @@ function checked<S extends TSchema>(schema: S, args: unknown): Static<S> {
 const prepareRead = (args: unknown) => checked(readParams, args)
 const prepareWrite = (args: unknown) => checked(writeParams, args)
 
-function result(value: unknown, uiText: string) {
+type Display = { uiText: string; source?: 'body' | 'output' }
+
+function result(value: unknown, uiText: string, source?: Display['source']) {
   return {
     content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value) }],
-    details: { uiText },
+    details: { uiText, source },
   }
 }
 
+// Keep the full payload in content only. Older sessions store the entire display in uiText.
 function renderResult(
-  res: { content: { type: string; text?: string }[]; details?: { uiText?: string } },
-  _options: unknown,
+  res: { content: { type: string; text?: string }[]; details?: Display },
+  { expanded }: { expanded: boolean },
   _theme: unknown,
   ctx: { isError?: boolean },
 ) {
   const message = res.content.find((c) => c.type === 'text')?.text ?? ''
-  const text = ctx?.isError || !res.details?.uiText ? errorZh(message) : res.details.uiText
-  return new Text(sanitizeText(text), 0, 0)
+  const display = res.details
+  if (ctx?.isError || !display) return new Text(sanitizeText(errorZh(message)), 0, 0)
+  let text = display.uiText
+  if (display.source === 'output') text += '\n' + message
+  if (display.source === 'body') {
+    try {
+      text = JSON.parse(message).body || '尚未写入方案'
+    } catch {
+      text = '无法显示正文，请用 /plan show 查看当前方案'
+    }
+  }
+  text = sanitizeText(text)
+  if (!expanded && display.source) {
+    const preview = text.slice(0, 600).split('\n', 8).join('\n').replace(/[\uD800-\uDBFF]$/, '')
+    if (preview.length < text.length) text = preview + '\n… 展开查看完整结果'
+  }
+  return new Text(text, 0, 0)
 }
 
 export function attachTools(
@@ -107,7 +141,7 @@ export function attachTools(
     return result({
       status: next.status,
       baseDraft: next.draftId,
-      message: ready ? 'Awaiting user review via /plan review.' : 'Draft saved.',
+      message: ready ? 'Await /plan review.' : 'Saved.',
     }, (ready ? '方案已送审' : '草案已更新') + ' · ' + next.title)
   }
 
@@ -118,9 +152,8 @@ export function attachTools(
     exposure: 'model-only',
     executionMode: 'sequential',
     description:
-      'Write the full Markdown plan. Use the latest baseDraft after the first write. ' +
-      'Default draft for discussion. Set status to ready for user review once questions are resolved. ' +
-      'Omit body only to submit an existing draft unchanged.',
+      'Write full Markdown (default draft). After first write use latest baseDraft. ' +
+      'Set ready for review once questions are resolved. Omit body only for unchanged submission.',
     parameters: writeParams,
     prepareArguments: prepareWrite,
     renderCall: (args) => new Text(args.status === 'ready' ? '提交方案审阅' : '写入方案草稿', 0, 0),
@@ -134,7 +167,7 @@ export function attachTools(
     label: '查阅方案',
     prepareLoadout,
     exposure: 'model-only',
-    description: 'Use {} for the Markdown plan and baseDraft. Optional ls, grep and find views require planning permission.',
+    description: '{} reads plan and baseDraft. Planning views use path (default cwd). Pattern required for find (glob) and grep (regex).',
     parameters: readParams,
     prepareArguments: prepareRead,
     renderCall: () => new Text('查阅方案', 0, 0),
@@ -145,7 +178,7 @@ export function attachTools(
       const { view, path: root, pattern } = prepareRead(raw)
       if (!view) {
         if (root !== undefined || pattern !== undefined) throw Error('Use {} to read the plan')
-        return result({ body: p.body, status: p.status, baseDraft: p.draftId }, p.body || '尚未写入方案')
+        return result({ body: p.body, status: p.status, baseDraft: p.draftId }, '方案正文', 'body')
       }
       if (!writable(p) || !access.investigation(view)) throw Error(view + ' denied during planning')
       const path = root || '.'
@@ -154,7 +187,7 @@ export function attachTools(
         const text = (await createLsTool(ctx.cwd).execute(callId, { path, limit: 100 }, signal)).content
           .map((c) => (c.type === 'text' ? c.text : ''))
           .join('\n')
-        return result(text, '目录 · ' + path + '\n' + text)
+        return result(text, '目录 · ' + path, 'output')
       }
       if (!pattern?.trim()) throw Error('Supply a search pattern')
       const tool = view === 'find' ? createFindTool(ctx.cwd) : createGrepTool(ctx.cwd)
@@ -162,7 +195,7 @@ export function attachTools(
       const text = (await tool.execute(callId, { path, pattern, limit: 60, ...extra }, signal)).content
         .map((c) => (c.type === 'text' ? c.text : ''))
         .join('\n')
-      return result(text, (view === 'find' ? '查找文件' : '搜索内容') + ' · ' + path + '\n' + text)
+      return result(text, (view === 'find' ? '查找文件' : '搜索内容') + ' · ' + path, 'output')
     },
   })
 }

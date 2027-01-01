@@ -14,6 +14,7 @@ import type {
 } from '@earendil-works/pi-coding-agent'
 import type { Component, TUI } from '@earendil-works/pi-tui'
 import type { TranscriptContext } from '@earendil-works/pi-ai'
+import { Type } from 'typebox'
 
 function latest(ctx: TranscriptContext) {
   const result = ctx.messages.findLast((message) => message.role === 'toolResult')
@@ -28,6 +29,7 @@ async function fixture(
   mode: 'rpc' | 'print' | 'tui',
   ui?: Partial<ExtensionUIContext>,
   planPath?: string,
+  hideWait?: () => boolean,
 ) {
   const root = mkdtempSync(join(tmpdir(), 'pi-subagents-sdk-'))
   const agentDir = join(root, 'agent')
@@ -91,7 +93,13 @@ async function fixture(
           noSkills: true,
           noThemes: true,
           noPromptTemplates: true,
-          extensionFactories: [subagents],
+          extensionFactories: [subagents, pi => {
+            if (hideWait) pi.registerTool({
+              name: 'test_loadout', label: 'Test', description: 'Test', parameters: Type.Object({}),
+              prepareLoadout: () => ({ hiddenDeclarations: hideWait() ? ['wait_agent'] : [] }),
+              async execute() { return { content: [], details: {} } },
+            })
+          }],
           additionalExtensionPaths: planPath ? [resolve(planPath)] : [],
         },
       })
@@ -168,10 +176,14 @@ test('Pi SDK 派发、等待、同一 ID 续接和切换会话后自动恢复', 
     tool('spawn_agent', { role: 'Explorer', task: '检查连接池' }),
     (ctx) => {
       id = latest(ctx).id
+      const tools = getCurrentTools(ctx.messages).map(t => t.name)
+      assert.ok(tools.includes('wait_agent') && tools.includes('followup_agent'))
+      assert.doesNotMatch(getCurrentTools(ctx.messages).find(t => t.name === 'spawn_agent')!.description, /wait_agent/)
       return tool('wait_agent', { ids: [id], timeout: 5000 })
     },
     (ctx) => {
       reports.push(latest(ctx).results[0].result)
+      assert.ok(!getCurrentTools(ctx.messages).some(t => t.name === 'stop_agent'))
       return tool('followup_agent', { id, message: '追加边界检查' })
     },
     (ctx) => {
@@ -218,6 +230,56 @@ test('Pi SDK 派发、等待、同一 ID 续接和切换会话后自动恢复', 
   assert.equal(results[0].run, 3)
   assert.equal(worker.state.callCount, 4)
   assert.equal(planner.state.callCount, 5)
+  assert.deepEqual(errors, [])
+})
+
+test('仅在等待工具已授权且因无任务隐藏时提示派发后可等待', async t => {
+  let hidden = false
+  const { runtime, planner, reply, getCurrentTools, errors } = await fixture(t, 'rpc', undefined, undefined, () => hidden)
+  const descriptions: string[] = []
+  const probe = (ctx: TranscriptContext) => {
+    const tools = getCurrentTools(ctx.messages)
+    assert.ok(!tools.some(t => t.name === 'wait_agent'))
+    descriptions.push(tools.find(t => t.name === 'spawn_agent')!.description)
+    return reply('checked')
+  }
+  planner.setResponses([probe, probe, probe, probe])
+  await runtime.session.prompt('initial')
+  hidden = true
+  await runtime.session.prompt('hidden by loadout')
+  hidden = false
+  runtime.session.setActiveToolsByName(['spawn_agent'])
+  await runtime.session.prompt('disabled')
+  runtime.session.setActiveToolsByName(['spawn_agent', 'wait_agent'])
+  await runtime.session.prompt('enabled')
+  assert.deepEqual(descriptions.map(s => s.includes('wait_agent')), [true, false, false, true])
+  assert.deepEqual(errors, [])
+})
+
+test('同轮自动回传和等待只展示一次长报告，显式查询保留全文', async t => {
+  const { runtime, planner, worker, reply, tool, errors } = await fixture(t, 'print')
+  const report = 'evidence '.repeat(100).trim()
+  let id = ''
+  worker.setResponses([reply(report)])
+  planner.setResponses([
+    tool('spawn_agent', { role: 'Explorer', task: 'inspect' }),
+    ctx => { id = latest(ctx).id; return reply('pending') },
+    ctx => {
+      assert.ok(JSON.stringify(ctx.messages.at(-1)).includes(report))
+      return tool('wait_agent', { ids: [id] })
+    },
+    ctx => {
+      const row = latest(ctx).results[0]
+      assert.equal(row.id, id)
+      assert.match(row.result, /Same report/)
+      return tool('list_agents', { id, run: 1 })
+    },
+    ctx => { assert.equal(latest(ctx).result, report); return reply('done') },
+  ])
+  await runtime.session.prompt('Inspect')
+  assert.equal(planner.state.callCount, 5, JSON.stringify(runtime.session.messages.at(-1)))
+  const wait = runtime.session.messages.find(m => m.role === 'toolResult' && m.toolName === 'wait_agent')
+  assert.ok(wait?.role === 'toolResult' && JSON.stringify(wait.content).includes(report))
   assert.deepEqual(errors, [])
 })
 
@@ -484,7 +546,7 @@ test('Pi SDK 工作引用错误与交接保持英文，终端标签和嵌套错�
   planner.setResponses([
     ctx => {
       const declared = getCurrentTools(ctx.messages)
-      assert.equal(declared.length, 5)
+      assert.deepEqual(declared.map(t => t.name).sort(), ['list_agents', 'spawn_agent'])
       assert.ok(!declared.some(t => t.name === 'resume_agent' || t.name === 'send_message'))
       const role = (declared.find(t => t.name === 'spawn_agent')!.parameters as any).properties.role
       assert.ok(role.enum.includes('Explorer'))

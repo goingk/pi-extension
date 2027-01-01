@@ -431,7 +431,7 @@ test('compact English declarations and receipts, Chinese labels, no planning sho
     assert.equal(promptGuidelines, undefined)
     size += text.length
   }
-  assert.ok(size < 2000, 'total plan declarations ' + size)
+  assert.ok(size < 800, 'total plan declarations ' + size)
   await command('start')
   assert.match(fire('before_agent_start').message.content, /Do not implement until the user approves and starts/)
   const render = (res, isError = false) => tools.plan_read.renderResult(res, {}, {}, { isError }).render(100).join(' ')
@@ -477,4 +477,112 @@ test('manual editing guards concurrent changes, notifies the model and preserves
   assert.equal((await run('plan_read')).body, 'concurrent')
   await command('exit')
   assert.equal((await run('plan_read')).body, body)
+})
+
+test('long plan and search results have compact previews and one full payload', async () => {
+  const { ctx, command, run, tools } = runtime()
+  await command('start')
+  const long = '# Example\n' + 'line\n'.repeat(100) + 'final constraint'
+  const draft = await run('plan_write', { body: long })
+  assert.ok(JSON.stringify(draft).length < 90)
+  const read = await tools.plan_read.execute('x', {}, undefined, undefined, ctx)
+  const render = (r, expanded = false) => tools.plan_read.renderResult(r, { expanded }, {}, {}).render(100).join(' ')
+  assert.equal(JSON.parse(read.content[0].text).body, long)
+  assert.doesNotMatch(JSON.stringify(read.details), /final constraint/)
+  assert.doesNotMatch(render(read), /final constraint/)
+  assert.match(render(read), /展开/)
+  assert.match(render(read, true), /final constraint/)
+  assert.match(render({ ...read, details: { uiText: 'legacy display' } }), /legacy display/)
+  writeFileSync(join(home, 'sample.md'), 'example')
+  const ls = await tools.plan_read.execute('x', { view: 'ls' }, undefined, undefined, ctx)
+  assert.doesNotMatch(JSON.stringify(ls.details), /sample.md/)
+  assert.match(render(ls, true), /sample.md/)
+})
+
+test('a missing, failed or different write cannot replace the approved launch instructions', async () => {
+  const { command, run, fire } = runtime()
+  const body = 'constraint '.repeat(400)
+  await command('start')
+  await run('plan_write', { body, status: 'ready' })
+  await command('approve')
+  await command('implement')
+  const note = { role: 'custom', ...fire('before_agent_start').message }
+  const call = { role: 'assistant', content: [{ type: 'toolCall', name: 'plan_write', id: 'id', arguments: { body } }] }
+  const ok = { role: 'toolResult', toolName: 'plan_write', toolCallId: 'id', isError: false }
+  const project = (...prefix) => fire('context_with_system', { messages: [...prefix, note] })?.messages.at(-1) ?? note
+  assert.match(project(call, ok).content, /last full plan_write/)
+  assert.match(note.content, /plan_read.*pause/)
+  assert.equal(project(), note)
+  assert.equal(project(ok), note)
+  assert.equal(project(call, { ...ok, isError: true }), note)
+  call.content[0].arguments.body = body.slice(0, -1)
+  assert.equal(project(call, ok), note)
+})
+
+test('revision preserves the manual edit reminder once and rejects old receipts', async () => {
+  const { ctx, sm, command, run, fire } = runtime()
+  await command('start')
+  ctx.ui.editor = async () => 'user edit'
+  await command('edit')
+  const before = await run('plan_read')
+  await command('revise')
+  const { message } = fire('before_agent_start')
+  assert.match(message.content, /user edited.*plan_read/)
+  sm.appendCustomMessageEntry(message.customType, message.content, false, message.details)
+  assert.equal(fire('before_agent_start'), undefined)
+  await assert.rejects(run('plan_write', { body, baseDraft: before.baseDraft }), /Stale/)
+  const draft = await run('plan_read')
+  await run('plan_write', { status: 'ready', baseDraft: draft.baseDraft })
+  assert.equal(fire('before_agent_start'), undefined)
+})
+
+test('each model request advertises only usable investigation views without altering execution', async () => {
+  const { command, tools, fire, run } = runtime()
+  const file = join(home, 'pi-plan-mode.json')
+  const other = { name: 'read' }
+  const messages = [{ role: 'system', toolsAdded: [other, tools.plan_read] }]
+  const project = () => {
+    fire('before_agent_start')
+    const [system] = fire('context_with_system', { messages }).messages
+    assert.equal(system.toolsAdded[0], other)
+    assert.equal(system.toolsAdded[1].name, 'plan_read')
+    return system.toolsAdded[1]
+  }
+  const documentOnly = () => {
+    const { parameters, description } = project()
+    assert.deepEqual(parameters.properties, {})
+    assert.equal(Check(parameters, {}), true)
+    assert.equal(Check(parameters, { view: 'ls' }), false)
+    assert.doesNotMatch(description, /ls|find|grep|path|pattern/i)
+  }
+  await command('start')
+  try {
+    writeFileSync(file, JSON.stringify({ tools: { ls: false, find: false, grep: false } }))
+    documentOnly()
+    writeFileSync(file, JSON.stringify({ tools: { find: false, grep: false } }))
+    const ls = project()
+    assert.deepEqual(ls.parameters.properties.view.enum, ['ls'])
+    assert.doesNotMatch(ls.description, /find|grep|pattern/i)
+    assert.equal(Check(ls.parameters, { view: 'ls', path: '.' }), true)
+    assert.equal(Check(ls.parameters, { view: 'ls', pattern: '*' }), false)
+    writeFileSync(file, JSON.stringify({ tools: { ls: false, find: false } }))
+    const grep = project()
+    assert.deepEqual(grep.parameters.properties.view.enum, ['grep'])
+    assert.match(grep.description, /grep.*regex/)
+    assert.doesNotMatch(grep.description, /find|glob/)
+    assert.equal(Check(grep.parameters, { view: 'grep', pattern: 'a' }), true)
+    assert.equal(Check(tools.plan_read.parameters, { view: 'find', pattern: '*' }), true)
+    await assert.rejects(run('plan_read', { view: 'find', pattern: '*' }), /denied/)
+  } finally {
+    rmSync(file, { force: true })
+  }
+  await run('plan_write', ready)
+  assert.deepEqual(project().parameters.properties.view.enum, ['ls', 'grep', 'find'])
+  await command('approve')
+  documentOnly()
+  await command('implement')
+  documentOnly()
+  await command('revise')
+  assert.deepEqual(project().parameters.properties.view.enum, ['ls', 'grep', 'find'])
+  assert.equal(fire('context_with_system', { messages: [{ role: 'system', toolsAdded: [other] }] }), undefined)
 })

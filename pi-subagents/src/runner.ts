@@ -8,6 +8,8 @@ import type { Runner, RunnerOptions } from './contracts.ts'
 import { createRules, physicalPath, within } from './rules-agents.ts'
 import { selectTools } from './runner-tools.ts'
 import { sharedRuntime } from './pi-compat.ts'
+import { projectHandoffs } from './handoff.ts'
+import { workReads } from './work-read.ts'
 
 const temporary = new Map<string, SessionManager>()
 
@@ -192,15 +194,26 @@ export async function createRunner(opts: RunnerOptions): Promise<Runner> {
   const { model, label, runtime, thinkingLevel } = await resolveModel(opts)
   const scope = await selectTools(opts)
   const rules = createRules(cwd, agentDir, role.instructions)
+  const reads = opts.currentWork && role.tools.includes('read') ? workReads(opts.currentWork, opts.refsOnly) : undefined
   const settingsManager = SettingsManager.inMemory({
     ...opts.pi.getSettings(), packages: [], extensions: [], prompts: [], skills: [], themes: [],
     cacheWarming: 'off',
   }, { projectTrusted: ctx.isProjectTrusted() })
   const loader = new DefaultResourceLoader({
     cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
-    additionalExtensionPaths: scope.paths, extensionFactories: [...scope.factories, rules.extension],
+    additionalExtensionPaths: scope.paths,
+    extensionFactories: [
+      ...scope.factories, rules.extension, ...(opts.currentWork && opts.childId ? [projectHandoffs] : []),
+      ...(reads ? [reads.resolve, reads.verify] : []),
+    ],
+    extensionsOverride: reads?.order,
     noContextFiles: true, agentsFilesOverride: () => ({ agentsFiles: rules.initial }),
-    systemPrompt: '', systemPromptOverride: () => role.prompt, appendSystemPrompt: [],
+    systemPrompt: '', systemPromptOverride: () => !reads ? role.prompt : role.prompt +
+      '\n\nFor Work index details, reuse visible reads of the same ref/version. Read missing sections at <ref>/<counts key>. ' +
+      (opts.refsOnly ? 'Only assigned work sections are readable.' :
+        'Use assigned records only by default. Search files only for project work requested by the parent. Parent plans live in a separate session.') +
+      ' Report missing criteria as unverified.',
+    appendSystemPrompt: [],
   })
   await loader.reload()
   signal.throwIfAborted()

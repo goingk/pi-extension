@@ -25,6 +25,7 @@ export interface Task {
   role: string
   task: string
   refs?: string[]
+  refsOnly?: boolean
   effects?: Record<string, string>
   childFile?: string
   childId?: string
@@ -41,6 +42,7 @@ function validate(tasks: Task[]) {
       ids.has(task.id) ||
       !task.role ||
       !task.task ||
+      (task.refsOnly !== undefined && (task.refsOnly !== true || !task.refs?.length)) ||
       !task.rounds.length ||
       task.rounds.some(
         (r, i) =>

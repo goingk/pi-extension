@@ -49,7 +49,11 @@ export async function selectTools(opts: RunnerOptions) {
   const expected = new Map<string, string>()
   const host = opts.pi.getAllTools()
   const mcp: ToolInfo[] = []
+  if (opts.refsOnly && (!opts.currentWork || !opts.role.tools.includes('read')))
+    throw Error('refsOnly requires assigned work and read access')
   for (const selector of opts.role.tools) {
+    // Keep role extensions loaded for their policy hooks, even when their tools are disabled.
+    if (opts.refsOnly && selector !== 'read' && !selector.startsWith('ext:')) continue
     if (builtins.has(selector)) {
       expected.set(selector, 'builtin:' + selector)
       continue
@@ -65,7 +69,7 @@ export async function selectTools(opts: RunnerOptions) {
     if (ext) {
       const path = resolveExtension(opts, tool, ext[1])
       paths.add(path)
-      expected.set(name, path)
+      if (!opts.refsOnly) expected.set(name, path)
     } else if (mcpTool.test(name)) {
       mcp.push(tool)
     } else throw Error('Unknown tool ' + selector)

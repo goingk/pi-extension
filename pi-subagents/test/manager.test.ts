@@ -10,6 +10,7 @@ import { EventEmitter } from 'node:events'
 import { createHash } from 'node:crypto'
 import { participants, publishGroup, workRef } from '../src/work-refs.ts'
 import { Manager } from '../src/manager.ts'
+import { handoff } from '../src/handoff.ts'
 
 function fixture(test: TestContext, persistent = true, mode = 'tui') {
   const dir = mkdtempSync(join(tmpdir(), 'sub-test-'))
@@ -235,13 +236,17 @@ test('invalid initial settings retain queue and last valid limits survive bad ed
   const path = join(root, 'settings.json')
   writeFileSync(path, '{}x')
   const next = start()
-  assert.equal(next.spawn('Explorer', 'check').state, 'queued')
+  const paused = next.spawn('Explorer', 'check')
+  assert.equal(paused.state, 'queued')
+  assert.equal(paused.queuePaused, true)
   assert.ok(warnings.length)
   writeFileSync(path, '{}')
   next.configure({ widget: false, concurrency: { total: 1, roles: {} } })
   await tick()
   writeFileSync(path, '{"concurrency":{"total":0}}')
-  assert.equal(next.spawn('Explorer', 'check2').state, 'queued')
+  const limited = next.spawn('Explorer', 'check2')
+  assert.equal(limited.state, 'queued')
+  assert.equal(limited.queuePaused, undefined)
   jobs[0].finish('ok')
   await tick()
   assert.equal(jobs.length, 2)
@@ -392,6 +397,50 @@ test('multiple participants track acknowledged versions independently across wai
   assert.equal(rows()[0].versions[ref], old)
 })
 
+test('resuming a record check never asks the child to inspect project files', async t => {
+  const { pi, ctx, m, jobs } = fixture(t)
+  const ref = workRef('source', 'A')
+  publishGroup(pi, ctx, 'source', [{ id: 'A', title: 'record', revision: 1 }])
+  const { id } = m.spawn('Explorer', 'verify', [ref], true)
+  await tick()
+  await m.stop(id)
+  await tick()
+  await m.resume(id)
+  await tick()
+  assert.equal(jobs[1].o.refsOnly, true)
+  assert.match(jobs[1].prompt, /current work index only.*missing evidence\.[\s\S]*Original task: verify/)
+  assert.doesNotMatch(jobs[1].prompt, /files|prior effects/)
+  assert.ok(jobs[1].prompt.includes(ref))
+})
+
+test('refsOnly stays restricted across reload and follow-up, without granting read', async t => {
+  const { pi, ctx, m, jobs, start, root } = fixture(t)
+  const ref = workRef('source', 'A')
+  publishGroup(pi, ctx, 'source', [{ id: 'A', title: 'record', revision: 1 }])
+  assert.throws(() => m.spawn('Explorer', 'check', [], true), /nonempty refs/)
+  const { id } = m.spawn('Explorer', 'check', [ref], true)
+  await tick()
+  assert.equal(jobs[0].o.refsOnly, true)
+  assert.deepEqual(m.list()[0].tools, ['read'])
+  jobs[0].finish('ok')
+  await tick()
+  await m.close()
+  const restored = start()
+  await restored.send(id, 'again')
+  await tick()
+  assert.equal(jobs[1].o.refsOnly, true)
+  assert.equal(restored.list()[0].refsOnly, true)
+  jobs[1].finish('ok')
+  await tick()
+  const file = join(root, 'Explorer.md')
+  writeFileSync(file, readFileSync(file, 'utf8').replace(/^tools: .*$/m, 'tools: [ls]'))
+  assert.throws(() => restored.spawn('Explorer', 'check', [ref], true), /role with read/)
+  await restored.send(id, 'recheck')
+  await tick()
+  assert.equal(restored.list()[0].state, 'blocked')
+  assert.equal(jobs.length, 2)
+})
+
 test('queue, reload and tree revalidate nested refs before running and isolate invalid work', async (t) => {
   const { pi, ctx, m, jobs, start, branch } = fixture(t)
   m.configure({ concurrency: { total: 1, roles: {} }, widget: false })
@@ -431,7 +480,49 @@ test('queue, reload and tree revalidate nested refs before running and isolate i
   assert.equal(jobs[4].prompt, 'ordinary')
 })
 
-test('offline handoff provides verified section ranges without detail text or extra tools', async (t) => {
+test('handoff omits empty fields and retains explicit withdrawals in incremental updates', () => {
+  const item = { id: 'A', title: 'same', goal: 'same', constraints: [], dependsOn: [], refs: [],
+    revision: 3, version: 'current', ref: 'source', offline: false }
+  const full = handoff([item], ['read'])
+  assert.match(full, /replaces prior index/)
+  assert.deepEqual(JSON.parse(full.split('\n')[1]), {
+    index: [{ id: 'A', title: 'same', revision: 3, version: 'current', ref: 'source' }],
+  })
+  const removed = handoff([], ['read'], ['source'])
+  assert.match(removed, /changes only, replace each listed ref/)
+  assert.deepEqual(JSON.parse(removed.split('\n')[1]), { index: [], removed: ['source'] })
+})
+
+test('handoffs share identical requirements only when shorter and only for this batch', () => {
+  const shared = { globalGoal: 'Keep customer exports private', constraints: ['Export name and city only.'], acceptanceCount: 1 }
+  const items = ['A', 'B', 'C'].map(id => ({
+    id, title: 'Task ' + id, ref: 'source-' + id, version: 'v' + id, revision: 1,
+    offline: true, ...structuredClone(shared),
+  }))
+  const before = structuredClone(items)
+  const payload = handoff(items, ['read']).split('\n')[1]
+  assert.ok(payload.length < JSON.stringify({ index: items }).length)
+  const { index, sharedForListedRefs } = JSON.parse(payload)
+  assert.deepEqual(sharedForListedRefs, shared)
+  assert.deepEqual(index.map((row: object) => ({ ...row, ...sharedForListedRefs })), before)
+  assert.deepEqual(items, before)
+  assert.deepEqual(JSON.parse(handoff(items.slice(0, 1), ['read']).split('\n')[1]), { index: items.slice(0, 1) })
+
+  const short = items.slice(0, 2).map(({ globalGoal, constraints, acceptanceCount, ...rest }) => ({ ...rest, globalGoal: 'x' }))
+  assert.deepEqual(JSON.parse(handoff(short, ['read']).split('\n')[1]), { index: short })
+  const changed = [{ ...items[0], constraints: [], acceptanceCount: undefined }, items[1]]
+  const delta = handoff(changed, ['read'], [items[2].ref])
+  assert.match(delta, /replace each listed ref including shared fields/)
+  const update = JSON.parse(delta.split('\n')[1])
+  assert.deepEqual(update.sharedForListedRefs, { globalGoal: shared.globalGoal })
+  assert.deepEqual(update.removed, ['source-C'])
+  assert.equal(update.index[0].constraints, undefined)
+  assert.deepEqual(update.index[1].constraints, shared.constraints)
+  const different = [{ ...items[0], globalGoal: 'Different', acceptanceCount: 0 }, items[1]]
+  assert.equal(JSON.parse(handoff(different, ['read']).split('\n')[1]).sharedForListedRefs, undefined)
+})
+
+test('offline handoff resolves verified section ranges without exposing raw paths or extra tools', async (t) => {
   const { pi, ctx, m, jobs } = fixture(t)
   const previous = process.env.PI_CODING_AGENT_DIR
   process.env.PI_CODING_AGENT_DIR = ctx.cwd
@@ -452,13 +543,43 @@ test('offline handoff provides verified section ranges without detail text or ex
   ])
   m.spawn('Explorer', 'inspect', [ref])
   await tick()
-  assert.ok(jobs[0].prompt.includes(JSON.stringify(file)))
-  assert.match(jobs[0].prompt, /"offset":2,"limit":1/)
+  assert.doesNotMatch(jobs[0].prompt, /"path"|"ranges"|"offset"/)
+  assert.ok(jobs[0].prompt.includes(`Read only needed sections, e.g. read({path:"${ref}/constraints"})`))
+  const resolve = jobs[0].o.currentWork!
+  assert.equal(resolve(ref)?.path, file)
+  assert.deepEqual(resolve(ref)?.ranges?.constraints, { offset: 2, limit: 1 })
   assert.match(jobs[0].prompt, /"offline":true/)
+  assert.match(jobs[0].prompt, /"counts":\{"constraints":1\}/)
+  assert.doesNotMatch(jobs[0].prompt, /"removed"|"suggestions"|"acceptance"/)
   assert.doesNotMatch(jobs[0].prompt, /SECRET/)
   assert.deepEqual(jobs[0].o.role.tools, ['read', 'grep', 'find', 'ls'])
   writeFileSync(file, 'changed')
+  assert.throws(() => resolve(ref), /verification failed/)
   assert.throws(() => m.spawn('Explorer', 'bad', [ref]), new RegExp(ref))
+})
+
+test('work lookup checks branch ownership, nested reachability and acknowledged versions', async t => {
+  const { pi, ctx, m, jobs, branch } = fixture(t)
+  const child = workRef('source', 'child')
+  const parent = workRef('source', 'root')
+  const other = workRef('source', 'other')
+  const publish = (refs: string[]) => publishGroup(pi, ctx, 'source', [
+    { id: 'root', title: 'parent', revision: 1, refs },
+    { id: 'child', title: 'nested', revision: 1 },
+    { id: 'other', title: 'not assigned', revision: 1 },
+  ])
+  publish([child])
+  m.spawn('Explorer', 'inspect', [parent])
+  await tick()
+  const lookup = jobs[0].o.currentWork!
+  assert.equal(lookup(child)?.title, 'nested')
+  assert.equal(lookup(other), undefined)
+  const owner = branch.pop()
+  assert.equal(lookup(child), undefined)
+  branch.push(owner)
+  publish([])
+  assert.equal(lookup(child), undefined)
+  assert.match(jobs[0].pending[0], new RegExp('"removed":\\["' + child + '"\\]'))
 })
 
 test('partial delivery of consecutive revisions only advances acknowledged sources', async (t) => {
@@ -476,13 +597,18 @@ test('partial delivery of consecutive revisions only advances acknowledged sourc
   publish(2, 1)
   publish(2, 2)
   const job = jobs[0]
+  assert.equal(job.o.currentWork!(refs[0]), undefined)
+  assert.equal(job.o.currentWork!(refs[1]), undefined)
   assert.equal(job.pending.length, 2)
   assert.doesNotMatch(job.pending[1], /one-2/)
   job.o.onDelivered!(job.pending.pop()!)
+  assert.equal(job.o.currentWork!(refs[1])?.title, 'two-2')
+  assert.equal(job.o.currentWork!(refs[0]), undefined)
   pi.events.emit('work:changed', { sessionId: 'test', refs })
   assert.equal(job.pending.length, 1)
   job.finish('partial')
   const row = (await m.wait([id])).results[0]
+  assert.equal(job.o.currentWork!(refs[1]), undefined)
   assert.equal(row.versions![refs[0]], old[refs[0]])
   assert.notEqual(row.versions![refs[1]], old[refs[1]])
   assert.match(row.workWarning!, /Undelivered/)

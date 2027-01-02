@@ -19,7 +19,7 @@ function makeCtx() {
   return { ctx, sm }
 }
 
-function runtime(sm = makeCtx().sm) {
+function runtime(sm = makeCtx().sm, queued = undefined) {
   const hooks = new Map(),
     tools = {},
     changes = [],
@@ -56,7 +56,7 @@ function runtime(sm = makeCtx().sm) {
     getActiveTools: () => names,
     getCommands: () => [],
     sendUserMessage: (msg) => sent.push(msg),
-    sendMessage: (note) => sm.appendCustomMessageEntry(note.customType, note.content, false, note.details),
+    sendMessage: (note) => queued ? queued.push(note) : sm.appendCustomMessageEntry(note.customType, note.content, false, note.details),
   })
   const fire = (key, event = {}) =>
     hooks
@@ -139,9 +139,9 @@ test('ordinary sessions and archived plans hide all document tools, only users c
   assert.ok(!blocked('write') && blocked('plan_write'))
   assert.equal((await run('plan_read')).status, 'running')
   const note = fire('before_agent_start').message
-  assert.match(note.content, /Approved plan started.*reapproval/)
+  assert.match(note.content, /Implement the approved plan.*reapproval/)
   assert.ok(note.content.endsWith(body))
-  assert.deepEqual(sent, ['Start approved plan v1.'])
+  assert.deepEqual(sent, ['Start approved plan.'])
   await command('exit')
   assert.deepEqual(hidden(), names)
   assert.ok(names.every(blocked))
@@ -269,9 +269,9 @@ test('a new revision stays read-only pending human approval, cancelling restores
   assert.deepEqual(history(ctx).map(p => [p.revision, p.body]), [[2, 'v2'], [1, body]])
   assert.equal((await run('plan_read')).status, 'saved')
   assert.ok(hidden().includes('write'))
-  assert.deepEqual(sent, ['Start approved plan v1.'])
+  assert.deepEqual(sent, ['Start approved plan.'])
   await command('implement')
-  assert.deepEqual(sent, ['Start approved plan v1.', 'Start approved plan v2.'])
+  assert.deepEqual(sent, ['Start approved plan.', 'Start approved plan.'])
 })
 
 test('menu archive and explicit archive retire a revision permanently, exit alone can restore it', async () => {
@@ -413,7 +413,10 @@ test('long plans survive export, handoff and compaction without partial requirem
   sm.appendMessage({ role: 'user', content: '继续', timestamp: Date.now() })
   sm.appendCompaction('测试摘要', sm.getLeafId(), 4096)
   fire('session_compact')
-  assert.equal(sm.buildSessionProjection().messages.at(-1).content, note.content)
+  const restored = sm.buildSessionProjection().messages.at(-1).content
+  assert.match(restored, /Previously started plan.*reapproval/)
+  assert.match(restored, /Before further work.*plan_read.*pause/)
+  assert.doesNotMatch(restored, /Implement the approved plan|换行|末尾约束/)
   assert.equal(fire('before_agent_start'), undefined)
   assert.equal((await run('plan_read')).body, long)
 })
@@ -431,7 +434,7 @@ test('compact English declarations and receipts, Chinese labels, no planning sho
     assert.equal(promptGuidelines, undefined)
     size += text.length
   }
-  assert.ok(size < 800, 'total plan declarations ' + size)
+  assert.ok(size < 1100, 'total plan declarations ' + size)
   await command('start')
   assert.match(fire('before_agent_start').message.content, /Do not implement until the user approves and starts/)
   const render = (res, isError = false) => tools.plan_read.renderResult(res, {}, {}, { isError }).render(100).join(' ')
@@ -515,6 +518,8 @@ test('a missing, failed or different write cannot replace the approved launch in
   assert.equal(project(), note)
   assert.equal(project(ok), note)
   assert.equal(project(call, { ...ok, isError: true }), note)
+  const modified = { ...note, content: note.content + ' Additional constraint' }
+  assert.equal(fire('context_with_system', { messages: [call, ok, modified] }), undefined)
   call.content[0].arguments.body = body.slice(0, -1)
   assert.equal(project(call, ok), note)
 })
@@ -585,4 +590,280 @@ test('each model request advertises only usable investigation views without alte
   await command('revise')
   assert.deepEqual(project().parameters.properties.view.enum, ['ls', 'grep', 'find'])
   assert.equal(fire('context_with_system', { messages: [{ role: 'system', toolsAdded: [other] }] }), undefined)
+})
+
+test('planning views tolerate blank ls patterns and show a valid call for invalid patterns', async () => {
+  const { tools, ctx, command, fire } = runtime()
+  await command('start')
+  assert.match(fire('before_agent_start').message.content, /Implementation tools may be hidden until launch/)
+  const read = args => tools.plan_read.execute('x', args, undefined, undefined, ctx)
+  const plain = await read({ view: 'ls' })
+  for (const pattern of ['', '   ']) assert.deepEqual(await read({ view: 'ls', pattern }), plain)
+  for (const [view, pattern, example] of [
+    ['ls', '*', '{"view":"ls","path":"."}'],
+    ['find', ' ', '{"view":"find","pattern":"*.ts"}'],
+    ['grep', undefined, '{"view":"grep","pattern":"TODO"}'],
+    ['grep', false, '{"view":"grep","pattern":"TODO"}'],
+  ]) {
+    await assert.rejects(read({ view, pattern }), e => e.message.includes('plan_read(' + example + ')'))
+  }
+})
+
+test('launch combines only the paired action and instruction, preserving user version labels and history', async () => {
+  const { command, run, fire, sent } = runtime()
+  await command('start')
+  await run('plan_write', { body: '# Product v7', status: 'ready' })
+  await command('approve')
+  await command('implement')
+  const note = { role: 'custom', ...fire('before_agent_start').message }
+  const action = { role: 'custom', customType: 'pw:plan:action:v2', content: sent[0] }
+  const messages = [action, note]
+  assert.deepEqual(fire('context', { messages }).messages, [note])
+  assert.equal(messages.length, 2)
+  assert.match(note.content, /Implement the approved plan.*reapproval.*\n# Product v7/)
+  assert.doesNotMatch(note.content, /v1/)
+  assert.equal(fire('context', { messages: [action] }), undefined)
+  assert.equal(fire('context', { messages: [{ ...action, role: 'user' }, note] }), undefined)
+  assert.equal(fire('context', { messages: [{ ...action, content: 'Start approved plan v1.' }, note] }), undefined)
+  assert.equal(fire('context', { messages: [action, { ...note, content: 'Planning ended.' }] }), undefined)
+})
+
+test('local replacements use the original snapshot and keep literal text, title and line endings', async () => {
+  const { command, run, ctx } = runtime()
+  await command('start')
+  const draft = await run('plan_write', { body: '# First\r\nAB and C\r\n' })
+  const receipt = await run('plan_write', {
+    baseDraft: draft.baseDraft, status: 'ready',
+    replace: [
+      { old: 'B', new: '' }, { old: 'First', new: 'Second' },
+      { old: 'A', new: 'C' }, { old: 'C', new: '$& $$ $1' },
+    ],
+  })
+  assert.equal(receipt.status, 'ready')
+  assert.notEqual(receipt.baseDraft, draft.baseDraft)
+  assert.deepEqual(await run('plan_read'), {
+    body: '# Second\r\nC and $& $$ $1\r\n', status: 'ready', baseDraft: receipt.baseDraft,
+  })
+  assert.equal(loadState(ctx, PLAN).title, 'Second')
+})
+
+test('local replacement conflicts and malformed batches leave the entire draft untouched', async () => {
+  const { command, run, sm } = runtime()
+  await command('start')
+  const edit = { old: 'ABC', new: 'changed' }
+  await assert.rejects(run('plan_write', { replace: [edit] }), /Write body first/)
+  const body = 'ABC aaa'
+  const { baseDraft } = await run('plan_write', { body, status: 'ready' })
+  const stamp = sm.getLeafId()
+  const patch = (replace, extra = {}) => run('plan_write', { baseDraft, replace, ...extra })
+  for (const conflict of [body + ' ', 'changed aaa'])
+    await assert.rejects(patch([edit], { body: conflict }), /body or replace/)
+  await assert.rejects(run('plan_write', { body, replace: [edit] }), /Missing baseDraft/)
+  await assert.rejects(patch([edit], { body, baseDraft: 'stale' }), /Stale draft/)
+  await assert.rejects(patch([edit, { old: 'changed', new: 'x' }], { body }), /not found/)
+  await assert.rejects(run('plan_write', { replace: [edit] }), /Missing baseDraft/)
+  await assert.rejects(patch([edit], { baseDraft: 'stale' }), /Stale draft/)
+  await assert.rejects(patch([edit, { old: 'changed', new: 'x' }]), /not found/)
+  await assert.rejects(patch([{ old: 'aa', new: '' }]), /ambiguous/)
+  await assert.rejects(patch([edit, { old: 'BC', new: '' }]), /Overlapping/)
+  await assert.rejects(patch([{ old: ' ', new: 'x' }]), /must contain text/)
+  await assert.rejects(patch([{ old: body, new: '' }]), /cannot be empty/)
+  await assert.rejects(patch([{ old: 'ABC', new: 'x'.repeat(MAX_BODY) }]), /exceeds/)
+  await assert.rejects(patch([{ old: 'ABC', new: '\x1b' }]), /control character/)
+  for (const invalid of [[], Array(7).fill(edit), [{ old: '', new: 'x' }], [{ old: 'A' }],
+    [{ old: 'A', new: 12 }], [{ ...edit, index: 0 }]]) {
+    await assert.rejects(patch(invalid), /Invalid argument/)
+  }
+  assert.equal(sm.getLeafId(), stamp)
+  assert.deepEqual(await run('plan_read'), { body, status: 'ready', baseDraft })
+})
+
+test('approval after a patch always uses the edited document, even with an older full write in context', async () => {
+  for (const size of [200, 3000]) for (const echo of [false, true]) {
+    const { command, run, fire, ctx } = runtime()
+    await command('start')
+    const body = 'old requirement\n' + 'x'.repeat(size)
+    const { baseDraft } = await run('plan_write', { body })
+    const patch = { baseDraft, ...(echo ? { body } : {}), replace: [{ old: 'old', new: 'new' }], status: 'ready' }
+    await run('plan_write', patch)
+    await command('approve')
+    await command('implement')
+    const note = { role: 'custom', ...fire('before_agent_start').message }
+    const messages = [{ body }, patch].flatMap((args, id) => [
+      { role: 'assistant', content: [{ type: 'toolCall', name: 'plan_write', id, arguments: args }] },
+      { role: 'toolResult', toolName: 'plan_write', toolCallId: id, isError: false },
+    ])
+    for (const prefix of [messages, messages.slice(0, 2), messages.slice(2), []]) {
+      const result = fire('context_with_system', { messages: [...prefix, note] })
+      const launch = result?.messages.at(-1) ?? note
+      assert.doesNotMatch(launch.content, /last full plan_write|old requirement/)
+      if (size < 2700) assert.ok(launch.content.endsWith(body.replace('old', 'new')))
+      else assert.match(launch.content, /plan_read.*pause/)
+    }
+    assert.equal(history(ctx)[0].body, body.replace('old', 'new'))
+    assert.equal((await run('plan_read')).body, history(ctx)[0].body)
+  }
+})
+
+test('revising a ready draft supplies a fresh id only alongside the verified full write', async () => {
+  const { command, fire, run, sm } = runtime()
+  await command('start')
+  const initial = fire('before_agent_start').message
+  sm.appendCustomMessageEntry(initial.customType, initial.content, false, initial.details)
+  const first = await run('plan_write', ready)
+  await command('revise 只改一处')
+  const note = { role: 'custom', ...fire('before_agent_start').message }
+  const current = loadState({ sessionManager: sm }, PLAN)
+  assert.notEqual(first.baseDraft, current.draftId)
+  assert.match(note.content, /plan_read/)
+  const call = { role: 'assistant', content: [{ type: 'toolCall', name: 'plan_write', id: 'a', arguments: ready }] }
+  const ok = { role: 'toolResult', toolName: 'plan_write', toolCallId: 'a', isError: false }
+  const project = (...prefix) => fire('context_with_system', { messages: [...prefix, note] })?.messages.at(-1) ?? note
+  assert.equal(project(), note)
+  assert.equal(project(ok), note)
+  assert.equal(project(call, { ...ok, isError: true }), note)
+  assert.equal(project(call, { ...ok, toolCallId: 'b' }), note)
+  const echoed = { ...ready, replace: [{ old: '旧接口', new: '旧接口' }] }
+  assert.equal(project({ ...call, content: [{ ...call.content[0], arguments: echoed }] }, ok), note)
+  assert.equal(project({ ...call, content: [{ ...call.content[0], arguments: { body: 'partial' } }] }, ok), note)
+  const verified = project(call, ok)
+  assert.ok(verified.content.includes('baseDraft ' + JSON.stringify(current.draftId)))
+  assert.doesNotMatch(verified.content, /plan_read/)
+  sm.appendCustomMessageEntry(note.customType, note.content, false, note.details)
+  assert.equal(fire('before_agent_start'), undefined)
+  await run('plan_write', { baseDraft: current.draftId, replace: [{ old: '旧接口', new: '新接口' }] })
+  assert.equal(fire('before_agent_start'), undefined)
+  assert.deepEqual(project(call, ok), verified)
+  assert.equal(project(), note)
+  const hidden = { ...note, content: '[redacted]' }
+  assert.equal(fire('context_with_system', { messages: [call, ok, hidden] }), undefined)
+  const noId = { ...note, details: { bodyHash: note.details.bodyHash } }
+  assert.equal(fire('context_with_system', { messages: [call, ok, noId] }), undefined)
+})
+
+test('manual edits require a fresh read even when identical text appears in the transcript', async () => {
+  const { command, fire, run, ctx } = runtime()
+  await command('start')
+  await run('plan_write', ready)
+  ctx.ui.editor = async () => 'human edit'
+  await command('edit')
+  await command('revise')
+  const note = { role: 'custom', ...fire('before_agent_start').message }
+  assert.match(note.content, /user edited.*plan_read/)
+  const call = { role: 'assistant', content: [{ type: 'toolCall', name: 'plan_write', id: 'a', arguments: { body: 'human edit' } }] }
+  const ok = { role: 'toolResult', toolName: 'plan_write', toolCallId: 'a', isError: false }
+  assert.equal(fire('context_with_system', { messages: [call, ok, note] }), undefined)
+})
+
+test('cancelling a revision retains the full original constraints without a second launch', async () => {
+  const { command, fire, run, sm, sent } = runtime()
+  const record = () => {
+    const note = fire('before_agent_start').message
+    sm.appendCustomMessageEntry(note.customType, note.content, false, note.details)
+    return note
+  }
+  await command('start')
+  const approved = body.repeat(6)
+  await run('plan_write', { body: approved, status: 'ready' })
+  await command('approve')
+  await command('implement')
+  assert.match(record().content, /Implement the approved plan/)
+  await command('revise')
+  record()
+  await run('plan_write', { body: 'unapproved', baseDraft: (await run('plan_read')).baseDraft })
+  await command('exit')
+  const restored = record()
+  assert.match(restored.content, /Previously started plan.*reapproval/)
+  assert.doesNotMatch(restored.content, /Implement the approved plan|unapproved/)
+  assert.ok(restored.content.endsWith(approved))
+  assert.equal(restored.details.bodyHash, undefined)
+  assert.equal(fire('before_agent_start'), undefined)
+  assert.deepEqual(sent, ['Start approved plan.'])
+})
+
+test('automatic compaction before a launch defers to the single explicit start instruction', async () => {
+  const queued = []
+  const { ctx, command, run, sm, fire, hidden } = runtime(undefined, queued)
+  await command('start')
+  await run('plan_write', ready)
+  await command('approve')
+  await command('implement')
+  ctx.isIdle = () => false
+  sm.appendCompaction('summary', sm.getLeafId(), 4096)
+  fire('session_compact')
+  assert.deepEqual(hidden(), ['plan_write'])
+  assert.deepEqual(queued, [])
+  const { message } = fire('before_agent_start')
+  assert.match(message.content, /Implement the approved plan/)
+  assert.ok(message.content.endsWith(body))
+  sm.appendCustomMessageEntry(message.customType, message.content, false, message.details)
+  assert.equal(fire('before_agent_start'), undefined)
+})
+
+test('preflight compaction queues just one phase note and still refreshes permissions', async () => {
+  for (const phase of ['planning', 'saved', 'running']) {
+    const queued = []
+    const { ctx, command, run, sm, fire, hidden } = runtime(undefined, queued)
+    await command('start')
+    if (phase !== 'planning') {
+      await run('plan_write', ready)
+      await command('approve')
+    }
+    if (phase === 'running') await command('implement')
+    const { message } = fire('before_agent_start')
+    sm.appendCustomMessageEntry(message.customType, message.content, false, message.details)
+    sm.appendMessage({ role: 'user', content: 'new turn', timestamp: Date.now() })
+    sm.appendCompaction('summary', sm.getLeafId(), 4096)
+    ctx.isIdle = () => false
+    const file = join(home, 'pi-plan-mode.json')
+    try {
+      writeFileSync(file, JSON.stringify({ tools: { grep: false }, skills: { design: false } }))
+      fire('session_compact')
+      assert.equal(queued.length, 1)
+      assert.match(queued[0].content, phase === 'running' ? /Previously started/ :
+        phase === 'saved' ? /Await user start/ : /Planning only/)
+      assert.equal(hidden().includes('grep'), phase !== 'running')
+      const systemPromptOptions = { skills: [{ name: 'design', filePath: join(home, 'SKILL.md') }] }
+      assert.equal(fire('before_agent_start', { systemPromptOptions }), undefined)
+      assert.equal(systemPromptOptions.skills.length, phase === 'running' ? 1 : 0)
+      const note = queued.shift()
+      sm.appendCustomMessageEntry(note.customType, note.content, false, note.details)
+      assert.equal(fire('before_agent_start'), undefined)
+    } finally {
+      rmSync(file, { force: true })
+    }
+  }
+})
+
+test('immediate retries bridge only an unflushed compaction note and never restore redacted content', async () => {
+  for (const phase of ['planning', 'saved', 'running']) {
+    const queued = []
+    const { ctx, command, run, sm, fire } = runtime(undefined, queued)
+    await command('start')
+    if (phase !== 'planning') {
+      await run('plan_write', ready)
+      await command('approve')
+    }
+    if (phase === 'running') await command('implement')
+    const { message } = fire('before_agent_start')
+    sm.appendCustomMessageEntry(message.customType, message.content, false, message.details)
+    sm.appendMessage({ role: 'user', content: 'retry', timestamp: Date.now() })
+    sm.appendCompaction('summary', sm.getLeafId(), 4096)
+    ctx.isIdle = () => false
+    fire('session_compact', { reason: 'overflow', willRetry: true })
+    const original = sm.buildSessionProjection().messages
+    const { messages } = fire('context', { messages: original })
+    assert.equal(messages.length, original.length + 1)
+    const hint = messages.at(-1)
+    assert.equal(hint.details, undefined)
+    assert.match(hint.content, phase === 'running' ? /Previously started.*reapproval[\s\S]*plan_read.*pause/ :
+      phase === 'saved' ? /Await user start/ : /Planning only/)
+    assert.doesNotMatch(hint.content, /Implement the approved plan|登录优化|旧接口/)
+    assert.equal(queued.length, 1)
+    const note = queued.shift()
+    const redacted = { ...note, role: 'custom', content: '[redacted]' }
+    assert.equal(fire('context', { messages: [...original, redacted] }), undefined)
+    sm.appendCustomMessageEntry(note.customType, note.content, false, note.details)
+    assert.equal(fire('context', { messages: original }), undefined)
+  }
 })

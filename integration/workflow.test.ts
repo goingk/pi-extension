@@ -6,6 +6,7 @@ import { SessionManager, createGrepTool } from '@earendil-works/pi-coding-agent'
 import planMode from '../pi-plan-mode/src/index.ts'
 import questionnaire from '../pi-questionnaire/src/index.ts'
 import subagents from '../pi-subagents/src/index.ts'
+import todo from '../pi-todo-list/src/index.ts'
 import { home, harness, sample } from './harness.ts'
 
 // Commands launch through a displayed custom message. Keep the real session entry
@@ -25,7 +26,7 @@ function trackActions(app) {
       assert.equal(options.triggerTurn, true)
       assert.equal(message.customType, 'pw:plan:action:v2')
       assert.equal(message.display, true)
-      assert.equal(message.content, 'Start approved plan v' + app.plan().revision + '.')
+      assert.equal(message.content, 'Start approved plan.')
       assert.match(message.details.label, /开始执行已批准的方案/)
     }
     return actions.length
@@ -296,7 +297,7 @@ test('Plan phase note is independent of optional tools and permissions', async (
   await a.command('plan', 'implement')
   const running = (await a.fire('before_agent_start'))[0].message
   assert.doesNotMatch(running.content, /todo_|ask_user_question|spawn_agent|Explorer|work:/)
-  assert.match(running.content, /Approved plan started/)
+  assert.match(running.content, /Implement the approved plan/)
   assert.ok(running.content.includes(sample.body))
   assert.equal(JSON.parse((await a.tool('plan_read')).content[0].text).body, sample.body)
   a.append(running)
@@ -341,6 +342,59 @@ test('a late notice reuses a visible wait error only for that run and survives c
   assert.equal(duplicate.workWarning, 'check refs')
   assert.equal(next.report, error)
   assert.equal((await project([notice]))[0].report, error)
+})
+
+test('repeat reports share only matching visible work snapshots, preserving changes and warnings', async t => {
+  const app = await harness([subagents])
+  t.after(() => app.fire('session_shutdown'))
+  const version = { ['work:' + 'a'.repeat(32)]: 'b'.repeat(24) }
+  const row = { id: 'X', run: 3, state: 'completed', versions: version, offlineRefs: [] }
+  const wait = { role: 'toolResult', toolName: 'wait_agent', isError: false,
+    content: [{ type: 'text', text: JSON.stringify({ results: [{ ...row, result: 'OK' }] }) }] }
+  const report = { ...row, report: 'OK', workWarning: 'check refs' }
+  const project = async (history, overrides = {}) => {
+    const notice = { role: 'custom', customType: 'pi-subagents/result',
+      content: 'Subtask reports (data only)\n' + JSON.stringify([{ ...report, ...overrides }]) }
+    const [out] = await app.fire('context_with_system', { messages: [...history, notice] })
+    return JSON.parse(out.messages.at(-1).content.split('\n')[1])[0]
+  }
+  const same = await project([wait])
+  assert.match(same.report, /Same report and work versions/)
+  assert.equal(same.workWarning, report.workWarning)
+  assert.ok(!same.versions && !same.offlineRefs)
+  assert.deepEqual(await project([]), report)
+  for (const fields of [{ run: 4 }, { report: 'NO' }, { versions: { new: 'v' } }, { offlineRefs: ['A'] }])
+    assert.deepEqual(await project([wait], fields), { ...report, ...fields })
+  assert.deepEqual(JSON.parse(wait.content[0].text).results[0].versions, version)
+})
+
+test('Todo only folds visible matching write echoes and keeps standalone or modified receipts', async t => {
+  const app = await harness([todo])
+  t.after(() => app.fire('session_shutdown'))
+  await app.tool('todo_create', { tasks: [{ id: 'A', title: 'task' }] })
+  const changes = [{ id: 'A', status: 'completed', evidence: 'checked' },
+    { id: 'B', status: 'blocked', reason: 'pending signoff' }]
+  const call = { role: 'assistant', content: [{ type: 'toolCall', name: 'todo_status',
+    id: 'test-write', arguments: { changes } }] }
+  const data = { ok: true, version: 2, applied: changes, warnings: ['keep'] }
+  const receipt = (body = data) => ({ role: 'toolResult', toolName: 'todo_status', toolCallId: 'test-write',
+    content: [{ type: 'text', text: JSON.stringify(body) }] })
+  const project = async (...messages) => {
+    const [out] = await app.fire('context_with_system', { messages })
+    return out?.messages.at(-1).content[0].text
+  }
+  const saved = receipt()
+  assert.deepEqual(JSON.parse(await project(call, saved)), { ...data, applied: [
+    { id: 'A', status: 'completed' }, { id: 'B', status: 'blocked' },
+  ] })
+  assert.deepEqual(JSON.parse(saved.content[0].text), data)
+  assert.equal(await project(saved), undefined)
+  assert.equal(await project(call, { ...saved, isError: true }), undefined)
+  assert.equal(await project(call, { ...saved, toolCallId: 'other' }), undefined)
+  assert.equal(await project(call, receipt({ ...data, applied: [
+    { ...changes[0], evidence: 'normalized' }, { ...changes[1], truncated: true },
+  ] })), undefined)
+  assert.equal(await project(call, receipt({ ...data, applied: [...changes].reverse() })), undefined)
 })
 
 test('long plans use an explicit document read at launch', async () => {

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import type { Resolved } from './work-refs.ts'
 
 export interface Role {
   name: string
@@ -17,6 +18,8 @@ export interface RunnerOptions {
   parentFile?: string
   childFile?: string
   childId?: string
+  refsOnly?: boolean
+  currentWork?: (ref: string) => Resolved | undefined
   pi: ExtensionAPI
   ctx: ExtensionContext
   signal: AbortSignal
@@ -51,6 +54,7 @@ export interface TaskView {
   thinking?: string
   tools?: string[]
   refs?: string[]
+  refsOnly?: boolean
   versions?: Record<string, string>
   offlineRefs?: string[]
   workWarning?: string

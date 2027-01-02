@@ -7,7 +7,6 @@ import {
   normalizeAndValidate,
   validationHint,
   questionRef,
-  safeCallId,
 } from './types.ts'
 
 export interface ToolResult {
@@ -27,16 +26,21 @@ function formatNote(note: string): string {
 function submittedText(
   details: QuestionnaireDetails, questions: readonly QuestionData[], toolCallId: string, compact = false,
 ): string {
-  const sharedId = compact && questions.length > 1
-  const lines: string[] = sharedId ? ['Q' + safeCallId(toolCallId)] : []
+  const lines: string[] = []
   const answers = new Map(details.answers.map(answer => [answer.questionIndex, answer]))
   questions.forEach((q, i) => {
     const answer = answers.get(i)
     const notes = answer?.notes ?? details.unansweredNotes?.[i]
-    const ref = sharedId ? '#' + (i + 1) + ' ' : '[' + questionRef(toolCallId, i) + '] '
+    // The protocol already pairs the projected text with the call ID.
+    const ref = compact ? '#' + (i + 1) + ' ' : '[' + questionRef(toolCallId, i) + '] '
     const value = answer ? formatAnswer(answer.answer) : 'Unanswered (no consent)'
-    if (compact) lines.push(ref + value)
-    else lines.push(ref + sanitizeMultiline(q.question), answer ? 'Answer: ' + value : value)
+    if (compact) {
+      // A write-in is part of the submitted answer, even when mixed with
+      // preset choices. Keep the JSON value distinct from free-form notes.
+      const choices = answer ? [answer.answer].flat() : []
+      const custom = choices.some(label => !q.options.some(option => option.label === label))
+      lines.push(ref + (custom ? 'User chose (incl. write-in) ' : '') + value)
+    } else lines.push(ref + sanitizeMultiline(q.question), answer ? 'Answer: ' + value : value)
     if (notes) lines.push('Note: ' + formatNote(notes))
   })
   if (details.globalNote) lines.push('Global note: ' + formatNote(details.globalNote))

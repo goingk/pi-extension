@@ -1,5 +1,5 @@
 import { describeWork, hasSource, listSnapshot, refEditor, taskRef } from './links.ts'
-import { publishGroups, readWork, resolveWork } from './work-refs.ts'
+import { publishGroups, readWorkSnapshot } from './work-refs.ts'
 import { randomUUID } from 'node:crypto'
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import {
@@ -530,14 +530,14 @@ export function readTodo(pi: ExtensionAPI, ctx: TodoCtx, opts: ReadOptions = {})
       out.item = summarize(task)
       out.warnings = out.item.warnings
     }
-    const source = resolveWork(ctx, opts.ref)
+    const { source, body: raw } = readWorkSnapshot(ctx, opts.ref, opts.section)
     if (!task) {
       const { id, title, goal, globalGoal } = source
       out.sourceInfo = { id, title, goal, globalGoal }
     }
     const global = !opts.section || opts.section === 'constraints' ? (source.constraints ?? []) : []
     out.ref = opts.ref
-    const body = withoutSnapshotNotice(readWork(ctx, opts.ref, opts.section))
+    const body = withoutSnapshotNotice(raw)
     out.workText = [...global, body].join('\n')
     const count = source.acceptanceCount ?? 0
     out.workHeaderZh = global.map((s, i) =>

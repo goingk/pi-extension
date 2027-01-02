@@ -20,6 +20,7 @@ import {
   CUSTOM_OPTION_LABEL,
   displayAnswer,
   displayChoices,
+  questionArgs,
   questionRef,
   sanitizeInline,
   sanitizeMultiline,
@@ -755,7 +756,8 @@ interface RenderResultLike {
 }
 
 export function renderAskCall(args: RenderArgs, theme: Theme): Text {
-  const list = Array.isArray(args?.questions) ? args.questions : []
+  const { questions } = (questionArgs(args) ?? {}) as RenderArgs
+  const list = Array.isArray(questions) ? questions : []
   const headers = list
     .map((item, index) => {
       const record = item as { header?: unknown } | null | undefined

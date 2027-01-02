@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { validateToolArguments } from '@earendil-works/pi-ai'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { Value } from 'typebox/value'
+import { errorZh } from '../src/render.ts'
 import { registerTools } from '../src/tools.ts'
 import { applyChanges } from '../src/core.ts'
 
@@ -30,14 +31,15 @@ test('五工具声明保持精简，序列化后的枚举和操作字段仍受�
   const getDescription = tools.find(t => t.name === 'todo_get').description
   assert.match(getDescription, /version.*selfRef.*hand[ -]?off/i)
   assert.doesNotMatch(declarations.join(''), /itemId|move_detail|replace_detail|add_detail|remove_detail/)
+  assert.match(getDescription, /ref=selfRef.*ref=sources\[\]\.ref/)
   assert.match(getDescription, /all.*evidence/i)
   assert.match(getDescription, /applied.*version.*request.*missing/i)
-  assert.match(tools.find(t => t.name === 'todo_status').description, /completed.*omit evidence.*result/i)
+  assert.match(tools.find(t => t.name === 'todo_status').description, /batch.*prerequisites.*skip in_progress.*completed.*omit evidence.*result/i)
   assert.doesNotMatch(tools.find(t => t.name === 'todo_edit').description, /100 max/i)
   assert.equal(Value.Check(get, { ref: 'T1' }), false)
   assert.equal(Value.Check(get, { id: 'T1', section: 'all' }), true)
   const status = schemas.get('todo_status')
-  assert.match(status.properties.version.description, /required to replace or clear prior evidence/i)
+  assert.match(status.properties.version.description, /omit unless replacing or clearing prior evidence/i)
   for (const value of ['pending', 'in_progress', 'blocked', 'completed', 'cancelled', 'start', false]) {
     const row = { id: 'T1', status: value }
     const valid = value !== 'start' && value !== false
@@ -204,6 +206,11 @@ for (const raw of [true, false]) {
     const summary = await call('todo_get', { id: 'A' })
     const all = await call('todo_get', { id: 'A', section: 'all' })
     assert.deepEqual(await call('todo_get', { id: 'A', detail: true }), all)
+    const ref = summary.item.selfRef
+    assert.deepEqual(await call('todo_get', { ref }), summary)
+    assert.deepEqual(await call('todo_get', { ref, section: 'all' }), all)
+    await assert.rejects(call('todo_get', { ref, section: 'other' }), /Invalid get arguments/)
+    await assert.rejects(call('todo_get', { ref: ref + 'x' }), /Unlinked ref/)
     for (const result of [summary, all, await call('todo_get', { id: 'A', ref: summary.item.selfRef })]) {
       assert.equal(result.item.id, 'A')
       assert.equal(result.items, undefined)
@@ -212,7 +219,47 @@ for (const raw of [true, false]) {
     }
   })
 
-  test(path + ' 状态工具只接受状态变更，拒绝错配字段、嵌套版本和类型转换', async () => {
+  test(path + ' 编辑和状态批次仅兼容每行一致的清单版本，保留严格校验与原子性', async () => {
+    const call = createCaller(raw)
+    const { version } = await call('todo_create', { tasks: ['A', 'B'].map(id => ({ id, title: id })) })
+    const before = await call('todo_list', {})
+    for (const [name, fields] of [['todo_edit', { goal: 'New' }], ['todo_status', { status: 'completed' }]] as const) {
+      const a = { id: 'A', ...fields, version }
+      const b = { id: 'B', ...fields }
+      for (const input of [
+        { changes: [a, b] }, { changes: [b, a] }, { changes: [a, { ...b, version: version + 1 }] },
+        { version, changes: [a] }, { version: version + 1, changes: [a] },
+      ]) await assert.rejects(call(name, input), (error: Error) => {
+        assert.match(error.message, /version at the top level/)
+        assert.match(errorZh(error), /顶层.*整数版本号/)
+        return true
+      })
+      for (const bad of [true, '1', null, 1.1, Number.MAX_SAFE_INTEGER + 1])
+        await assert.rejects(call(name, { changes: [{ ...a, version: bad }] }), /Invalid version/)
+      await assert.rejects(call(name, { changes: [a, { ...b, version, extra: true }] }), /Change 2/)
+      await assert.rejects(call(name, { changes: [a, { ...b, version, id: 'missing' }] }), /Change 2/)
+      assert.deepEqual(await call('todo_list', {}), before)
+    }
+    const changes = ['A', 'B'].map(id => ({ id, version, goal: 'New' }))
+    const edited = await call('todo_edit', { changes })
+    assert.equal(edited.version, version + 1)
+    assert.equal(changes[0].version, version)
+    const finish = { id: 'A', status: 'completed', evidence: 'First', version: edited.version }
+    const done = await call('todo_status', { changes: [finish] })
+    await assert.rejects(call('todo_status', { changes: [{ ...finish, evidence: 'Overwrite' }] }), staleVersion)
+    await assert.rejects(call('todo_edit', { changes: [{ id: 'B', version: edited.version, detail: { constraints: [] } }] }), staleVersion)
+    const get = () => call('todo_get', { id: 'A', section: 'all' })
+    assert.equal((await get()).item.evidence.text, 'First')
+    const saved = await call('todo_status', { changes: [
+      { ...finish, version: done.version, evidence: 'Second' },
+      { id: 'B', status: 'completed', version: done.version },
+    ] })
+    assert.equal(saved.version, done.version + 1)
+    assert.equal(saved.progress.completed, 2)
+    assert.equal((await get()).item.evidence.text, 'Second')
+  })
+
+  test(path + ' 状态工具只接受状态变更，拒绝错配字段和类型转换', async () => {
     const call = createCaller(raw)
     await call('todo_create', { tasks: [
       { id: 'A', title: 'Publish' }, { id: '1', title: 'Numeric ID' },
@@ -233,7 +280,6 @@ for (const raw of [true, false]) {
     }
     await reject({ changes: [] })
     await reject({ ...start, changes: [start] })
-    await reject({ changes: [{ ...start, version: before.version }] })
     for (const version of [true, '1', null, 1.1, Number.MAX_SAFE_INTEGER + 1]) {
       await reject({ ...start, version })
       await reject({ changes: [start], version })
@@ -244,6 +290,13 @@ for (const raw of [true, false]) {
     assert.deepEqual((await call('todo_list', {})).items.map((t: any) => t.status), ['in_progress', 'completed'])
   })
 }
+
+test('自身引用不能绕过本地任务读取权限', async () => {
+  const call = createCaller(false, { allowRecovery: false })
+  await call('todo_create', { tasks: [{ id: 'A', title: 'Private' }] })
+  const { item } = await call('todo_get', { id: 'A' })
+  await assert.rejects(call('todo_get', { ref: item.selfRef, section: 'all' }), /Denied|unavailable/)
+})
 
 test('取消父项不改变已完成子项，恢复父项后可继续交接', async () => {
   const call = createCaller()
@@ -256,9 +309,13 @@ test('取消父项不改变已完成子项，恢复父项后可继续交接', as
   ] })
   const child = () => call('todo_get', { id: 'C', section: 'all' })
   const blocked = await child()
+  assert.deepEqual(await call('todo_get', { ref: blocked.item.selfRef, section: 'all' }), blocked)
+  const ref = (await call('todo_get', { id: 'P' })).item.selfRef
+  await assert.rejects(call('todo_get', { ref }), /Unlinked ref/)
   assert.match(blocked.message, /Reopen cancelled parent P before handing off selfRef/)
   assert.doesNotMatch(blocked.message, /selfRef is for handoff/)
   await call('todo_status', { id: 'P', status: 'pending' })
+  assert.deepEqual(await call('todo_get', { ref }), await call('todo_get', { id: 'P' }))
   const restored = await child()
   assert.doesNotMatch(restored.message ?? '', /Reopen cancelled parent|selfRef is for handoff|No linked sources/)
   assert.equal(restored.item.selfRef, blocked.item.selfRef)

@@ -1261,9 +1261,23 @@ test('普通读取省略常规提示，完整读取开放任务的详情时才�
   applyChanges(pi, ctx, { changes: [{ op: 'reopen', id: 'A' }] })
   const detail = ensureTodo(pi, ctx).active!.tasks[0].detail!
   writeFileSync(detailPath(ctx, detail), 'corrupt')
-  const failed = await read(all)
-  assert.equal(failed.detailError, 'Invalid detail')
-  assert.equal(failed.message, undefined)
+  ctx.executeTool = async (name: string, args: object) => ({
+    result: await tools.find(t => t.name === name).execute('nested', args, undefined, undefined, ctx),
+  })
+  const ref = full.item.selfRef
+  for (const missing of [false, true]) {
+    if (missing) rmSync(detailPath(ctx, detail))
+    const failed = await read(all)
+    assert.equal(failed.detailError, 'Invalid detail')
+    assert.equal(failed.message, undefined)
+    assert.deepEqual(await read({ ref }), await read({ id: 'A' }))
+    assert.deepEqual(await read({ ref, section: 'all' }), failed)
+    await assert.rejects(read({ ...all, ref }), (error: Error) => {
+      assert.match(error.message, /detail verification failed/)
+      assert.doesNotMatch(error.message, /ENOENT|task-details|pi-todo-test-/)
+      return true
+    })
+  }
 })
 
 test('已关闭任务需先通过状态工具重开，返工按回执版本逐步提交', async () => {
@@ -1317,6 +1331,60 @@ test('已关闭任务需先通过状态工具重开，返工按回执版本逐�
   assert.equal(resolveWork(ctx, cancelled.item.selfRef).id, 'B')
 })
 
+test('自身引用须有唯一有效的任务，且权限检查期间不能切换分支或替换目标', async () => {
+  const { pi, ctx, sm } = makeHost()
+  const tools: any[] = []
+  pi.registerTool = (t: any) => tools.push(t)
+  registerTools(pi)
+  const get = tools.find(t => t.name === 'todo_get')
+  const read = (args: object) => get.execute('read', args, undefined, undefined, ctx)
+  const before = sm.getLeafId()!
+  const { version } = applyChanges(pi, ctx, { changes: [{ op: 'add', id: 'A', title: 'Private' }] })
+  const current = sm.getLeafId()!
+  const state = ensureTodo(pi, ctx)
+  const ref = readTodo(pi, ctx, { id: 'A' }).item!.ref!
+  const alias = () => read({ ref, section: 'all' })
+  await assert.rejects(alias(), /Local task read unavailable/)
+  ctx.executeTool = async () => ({ isError: true })
+  await assert.rejects(alias(), /Local task read unavailable/)
+  const nested = async (name: string, args: object) => {
+    assert.equal(name, 'todo_get')
+    assert.deepEqual(args, { id: 'A', section: 'all' })
+    return { result: await read(args) }
+  }
+  ctx.executeTool = async (...args: [string, object]) => {
+    const outcome = await nested(...args)
+    sm.branch(before)
+    return outcome
+  }
+  await assert.rejects(alias(), /Unlinked ref/)
+  sm.branch(current)
+  ctx.executeTool = async (...args: [string, object]) => {
+    const { result } = await nested(...args)
+    result.content[0].text = result.content[0].text.replace(ref, 'work:other')
+    return { result }
+  }
+  await assert.rejects(alias(), /Local task read unavailable/)
+  ctx.executeTool = nested
+  sm.appendCustomEntry('work:index:v1', {
+    pw: 1, owner: 'another-session',
+    value: { group: 'todo:' + state.active!.listId, items: [{ id: 'A', workId: state.active!.tasks[0].workId }] },
+  })
+  await assert.rejects(alias(), /removed or outside this branch/)
+  sm.branch(current)
+  publishGroup(pi, ctx, 'todo:' + state.active!.listId, [])
+  await assert.rejects(alias(), /removed or outside this branch/)
+  sm.branch(current)
+  state.active!.tasks.push(structuredClone(state.active!.tasks[0]))
+  saveState(pi, ctx, STATE_KEY, state)
+  await assert.rejects(alias(), /Unlinked ref/)
+  sm.branch(current)
+  applyChanges(pi, ctx, { version, changes: [
+    { op: 'remove', id: 'A' }, { op: 'add', id: 'A', title: 'Replacement' },
+  ] })
+  await assert.rejects(alias(), /Unlinked ref/)
+})
+
 test('按 ref 只读当前分支活动清单的来源，区分直接、间接和自身，不给共享来源绑定任务', async () => {
   const { pi, ctx, sm } = makeHost()
   const tools: any[] = []
@@ -1327,6 +1395,10 @@ test('按 ref 只读当前分支活动清单的来源，区分直接、间接和
   const read = async (args: object) => {
     const result = await tool.execute('read', args, undefined, undefined, ctx)
     return JSON.parse(result.content[0].text)
+  }
+  ctx.executeTool = async (name: string, args: object) => {
+    assert.equal(name, 'todo_get')
+    return { result: await tool.execute('nested', args, undefined, undefined, ctx) }
   }
   const group = 'external:shared'
   const root = workRef(group, 'R')
@@ -1372,16 +1444,23 @@ test('按 ref 只读当前分支活动清单的来源，区分直接、间接和
   assert.doesNotMatch(part.detailText!, /来源验收/)
   assert.equal((await read({ id: 'A', ref: child })).detailText, source.detailText)
   assert.match((await read({ id: 'A', ref: item.selfRef })).detailText, /本地限制/)
-  for (const args of [{ id: 'T', ref: child }, { ref: unlinked }, { ref: item.selfRef }, { id: 'B', ref: item.selfRef }])
+  assert.deepEqual(await read({ ref: item.selfRef, section: 'all' }), full)
+  const byRef = await tool.execute('ref', { ref: item.selfRef, section: 'constraints' }, undefined, undefined, ctx)
+  const byId = await tool.execute('id', { id: 'A', section: 'constraints' }, undefined, undefined, ctx)
+  assert.deepEqual(byRef, byId)
+  assert.equal(renderReadText(byRef.details), renderReadText(byId.details))
+  for (const args of [{ id: 'T', ref: child }, { ref: unlinked }, { id: 'B', ref: item.selfRef }])
     await assert.rejects(read(args), /Unlinked ref[\s\S]*without ref.*sources\[\]\.ref/)
   const removed = applyChanges(pi, ctx, { version: added.version, changes: [{ op: 'remove', id: 'B' }] })
   assert.equal((await read({ ref: child })).detailText, source.detailText)
   applyChanges(pi, ctx, { version: removed.version, changes: [
     { op: 'archive' }, { op: 'add', id: 'A', title: '另一清单' },
   ] })
+  await assert.rejects(read({ ref: item.selfRef }), /Unlinked ref/)
   await assert.rejects(read({ ref: root }), /Unlinked ref/)
   await assert.rejects(read({ ref: child }), /Unlinked ref/)
   sm.branch(branch)
+  await assert.rejects(read({ ref: item.selfRef }), /Unlinked ref/)
   await assert.rejects(read({ ref: child }), /Unlinked ref/)
   assert.throws(() => resolveWork(ctx, child), /outside this branch/)
 })

@@ -20,22 +20,36 @@ const strict = { additionalProperties: false }
 // remaining copy of a report must stand on its own, regardless of delivery order.
 function reportProjection() {
   const seen = new Set<string>()
+  const work = new Set<string>()
   return (text: string, automatic: boolean) => {
     const start = automatic ? text.indexOf('\n') + 1 : 0
     try {
       const data = JSON.parse(text.slice(start))
-      const rows = automatic ? data : data.results
+      const rows = automatic ? data : data.results ?? [data]
       if (!Array.isArray(rows)) return text
       let changed = false
       for (const row of rows) {
         const field = automatic ? 'report' : row.error !== undefined ? 'error' : 'result'
         const body = row[field]
-        if (!row.id || !row.run || typeof body !== 'string' || body.length <= 160) continue
+        if (!row.id || !row.run || typeof body !== 'string') continue
         const key = JSON.stringify([row.id, row.run, row.state, row.truncated, body])
-        if (seen.has(key)) {
+        // Versions can dwarf a short result. Only reuse a complete visible
+        // match, including offline sources. Keep new warnings on the row.
+        if (row.versions) {
+          const snapshot = JSON.stringify([key, row.versions, row.offlineRefs])
+          if (work.has(snapshot)) {
+            delete row.versions
+            delete row.offlineRefs
+            row[field] = '[Same report and work versions as above for this id/run]'
+            changed = true
+            continue
+          }
+          work.add(snapshot)
+        }
+        if (body.length > 64 && seen.has(key)) {
           row[field] = '[Same report as above for this id/run]'
           changed = true
-        } else seen.add(key)
+        } else if (body.length > 64) seen.add(key)
       }
       return changed ? text.slice(0, start) + JSON.stringify(data) : text
     } catch {
@@ -146,11 +160,23 @@ export default function subagents(pi: ExtensionAPI) {
   pi.on('before_agent_start', event => { loadout = event.systemPromptOptions })
   // Project only existing declarations. Do not enable tools excluded by the host or Plan.
   // Recompute on each model request, including continuations after a subtask fails.
-  pi.on('context_with_system', ({ messages }) => {
+  pi.on('context_with_system', ({ messages }, ctx) => {
     if (!manager) return
     const controls = manager.controls()
-    const hintWait = controls.get('wait_agent') === false && !loadout?.hiddenTools.includes('wait_agent') &&
+    // Omit the dispatch hint and keep the ordinary controls in place across
+    // dispatch and completion. Pi still applies exclusions and Plan permissions.
+    if (ctx.model && !loadout?.hiddenTools.includes('spawn_agent') &&
+        getCurrentTools(messages).some(t => t.name === 'spawn_agent')) {
+      pi.events?.emit?.('pi:stable-tools', {
+        sessionId: ctx.sessionManager.getSessionId(), provider: ctx.model.provider, model: ctx.model.id,
+        enable: () => {
+          for (const name of ['wait_agent', 'followup_agent', 'stop_agent']) controls.set(name, true)
+        },
+      })
+    }
+    const canWait = !loadout?.hiddenTools.includes('wait_agent') &&
       getCurrentTools(messages).some(t => t.name === 'wait_agent')
+    const hintWait = controls.get('wait_agent') === false && canWait
     const project = reportProjection()
     const roles = manager.roleChoices()
     const role = roles.length ? Type.Enum(roles.map(r => r.name), {
@@ -159,7 +185,7 @@ export default function subagents(pi: ExtensionAPI) {
     return { messages: messages.map(m => {
       if (m.role === 'custom' && m.customType === 'pi-subagents/result' && typeof m.content === 'string')
         return { ...m, content: project(m.content, true) }
-      if (m.role === 'toolResult' && m.toolName === 'wait_agent' && !m.isError &&
+      if (m.role === 'toolResult' && (m.toolName === 'wait_agent' || m.toolName === 'spawn_agent') && !m.isError &&
           m.content.length === 1 && m.content[0].type === 'text') {
         const part = m.content[0]
         return { ...m, content: [{ ...part, text: project(part.text, false) }] }
@@ -169,10 +195,13 @@ export default function subagents(pi: ExtensionAPI) {
       const keep = (t: { name: string }) => controls.get(t.name) !== false
       const added = toolsAdded?.filter(keep).map(t => {
         if (t.name !== 'spawn_agent') return t
-        if (hintWait) t = { ...t, description: t.description + ' If enabled, wait_agent appears after dispatch.' }
-        if (!role || !('properties' in t.parameters) ||
+        if (hintWait) t = { ...t, description: t.description + ' wait_agent available after dispatch.' }
+        if (!('properties' in t.parameters) ||
             !t.parameters.properties || typeof t.parameters.properties !== 'object') return t
-        return { ...t, parameters: { ...t.parameters, properties: { ...t.parameters.properties, role } } }
+        const properties: Record<string, unknown> = { ...t.parameters.properties }
+        if (role) properties.role = role
+        if (!canWait) delete properties.wait
+        return { ...t, parameters: { ...t.parameters, properties } }
       })
       const removed = toolsRemoved?.filter(keep)
       return { ...rest, ...(added?.length && { toolsAdded: added }), ...(removed?.length && { toolsRemoved: removed }) }
@@ -182,17 +211,51 @@ export default function subagents(pi: ExtensionAPI) {
   register({
     name: 'spawn_agent',
     label: '派发子任务',
-    description: 'Delegate asynchronously (shared cwd, no parent history). Returns id/run. Reports arrive automatically.',
+    description: 'Delegate (shared cwd, no parent history). Async by default with automatic reports.',
     parameters: Type.Object(
       {
         role: Type.String({ minLength: 1, description: 'Exact configured role name.' }),
-        task: Type.String({ minLength: 1, description: 'Include scope, context and expected result.' }),
+        task: Type.String({ minLength: 1, description: 'Include scope, criteria missing from refs and expected result.' }),
         refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: 'Copy work refs verbatim.' })),
+        refsOnly: Type.Optional(Type.Boolean({ description: 'Assigned records only. Requires refs and role read.' })),
+        wait: Type.Optional(Type.Boolean({ description: 'Get the report here if needed next.' })),
       },
       strict,
     ),
-    async execute(_, p) {
-      return output(get().spawn(p.role, p.task, p.refs))
+    async execute(_, p, signal, _onUpdate, ctx) {
+      const ticket = get().spawn(p.role, p.task, p.refs, p.refsOnly)
+      if (!p.wait) return output(ticket)
+      // Dispatch has committed. A blocked or cancelled wait must not cause a
+      // second dispatch. Honor the host's wait policy and filtered report.
+      const fallback = () => output({ ...ticket, waitUnavailable: true })
+      if (ticket.queuePaused || !ctx?.executeTool || loadout?.hiddenTools.includes('wait_agent') || signal?.aborted)
+        return fallback()
+      try {
+        const { result, isError } = await ctx.executeTool('wait_agent', { ids: [ticket.id], timeout: 120000 }, { signal })
+        if (isError || !result?.content.length) return fallback()
+        // Only flatten the ordinary single-report envelope. A policy hook
+        // may redact the whole report or attach extra warnings. The wait
+        // already consumed it, so forward those visible blocks verbatim.
+        const [part] = result.content
+        if (result.content.length === 1 && part.type === 'text') {
+          let data
+          try { data = JSON.parse(part.text) } catch { /* Plain-text policy response. */ }
+          const row = data?.results?.[0]
+          if (data?.cancelled === true && Object.keys(data).length === 4) return fallback()
+          const pending = data?.waiting?.[0]
+          if (data?.timedOut === true && pending?.id === ticket.id && pending.run === ticket.run &&
+              data.waiting.length === 1 && data.results?.length === 0 && Object.keys(data).length === 4)
+            return output({ ...pending, persistent: ticket.persistent, timedOut: true })
+          if (row?.id === ticket.id && row.run === ticket.run && row.state &&
+              data.results.length === 1 && data.waiting?.length === 0 && data.timedOut === false &&
+              data.cancelled === false && Object.keys(data).length === 4)
+            return output({ ...row, persistent: ticket.persistent })
+        }
+        const receipt = output({ id: ticket.id, run: ticket.run, persistent: ticket.persistent, waitResponse: 'attached' })
+        return { content: [...receipt.content, ...result.content], details: undefined }
+      } catch {
+        return fallback()
+      }
     },
   })
   register({

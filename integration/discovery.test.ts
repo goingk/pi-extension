@@ -109,7 +109,7 @@ for (let mask = 0; mask < 2 ** plugins.length; mask++) {
         assert.equal(b.plan().status, 'running')
         assert.equal(launches(b).length, 1)
         const [action] = launches(b)
-        assert.equal(action.content, 'Start approved plan v1.')
+        assert.equal(action.content, 'Start approved plan.')
         assert.equal(action.display, true)
         assert.match(action.details.label, /开始执行已批准的方案/)
         if (todo) {

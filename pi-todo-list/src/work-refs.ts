@@ -86,6 +86,14 @@ function snapshots(ctx: Ctx) {
   return current
 }
 
+// Check local identity only. The owning tool handles access and detail reads.
+export function hasLocalWork(ctx: Ctx, group: string, id: string, ref: string) {
+  const current = snapshots(ctx).get(group)
+  if (!current || current.owner !== ctx.sessionManager.getSessionId()) return false
+  const matches = current.items.filter(item => item.id === id)
+  return matches.length === 1 && workRef(group, id, matches[0].workId) === ref
+}
+
 // Each entry replaces the complete group. An omitted id stays removed on this branch.
 export function publishGroup(pi: ExtensionAPI, ctx: Ctx, group: string, items: Work[]) {
   publishGroups(pi, ctx, [{ group, items }])
@@ -220,7 +228,7 @@ function lookup(ctx: Ctx) {
   const table = new Map<string, { group: string; item: Work; owner: string }>()
   for (const [group, { items, owner }] of snapshots(ctx))
     for (const item of items) table.set(workRef(group, item.id, item.workId), { group, item, owner })
-  return (ref: string): Resolved => {
+  return (ref: string) => {
     const record = table.get(ref)
     if (!record) throw Error('Work reference removed or outside this branch ' + ref)
     const { group, item } = record
@@ -248,21 +256,24 @@ function lookup(ctx: Ctx) {
       }
     }
     if (count) result.acceptanceCount = count
+    let doc: ReturnType<typeof document> | undefined
     if (item.detail) {
       try {
-        const { path, ranges } = document(ctx.sessionManager.getSessionId(), item.detail, record.owner)
-        result.path = path
-        result.ranges = ranges
+        doc = document(ctx.sessionManager.getSessionId(), item.detail, record.owner)
+        result.path = doc.path
+        result.ranges = doc.ranges
       } catch (err) {
-        throw Error(ref + ' detail verification failed ' + String(err))
+        // Node filesystem errors can include private backing paths.
+        const cause = err instanceof Error && 'code' in err ? 'Error: Invalid work detail file' : String(err)
+        throw Error(ref + ' detail verification failed ' + cause)
       }
     }
-    return result
+    return { source: result, doc }
   }
 }
 
 export function resolveWork(ctx: Ctx, ref: string) {
-  return lookup(ctx)(ref)
+  return lookup(ctx)(ref).source
 }
 
 export function expandWork(ctx: Ctx, refs: string[]): Resolved[] {
@@ -273,7 +284,7 @@ export function expandWork(ctx: Ctx, refs: string[]): Resolved[] {
   function visit(ref: string) {
     if (stack.has(ref)) throw Error('Cyclic work reference ' + ref)
     if (found.has(ref)) return
-    const item = get(ref)
+    const { source: item } = get(ref)
     found.set(ref, item)
     stack.add(ref)
     for (const child of item.refs ?? []) visit(child)
@@ -284,9 +295,17 @@ export function expandWork(ctx: Ctx, refs: string[]): Resolved[] {
 }
 
 export function readWork(ctx: Ctx, ref: string, section?: Section): string {
-  const item = resolveWork(ctx, ref)
-  if (!item.detail) return '(none)'
-  const doc = document(ctx.sessionManager.getSessionId(), item.detail)
+  return readWorkSnapshot(ctx, ref, section).body
+}
+
+// A read must describe exactly the verified content it returns. Never keep
+// documents across calls or include the backing file in a handoff.
+export function readWorkSnapshot(ctx: Ctx, ref: string, section?: Section) {
+  const { source, doc } = lookup(ctx)(ref)
+  return { source, body: doc ? sectionText(doc, section) : '(none)' }
+}
+
+function sectionText(doc: ReturnType<typeof document>, section?: Section) {
   if (!section) {
     // Only generated headings and empty sections are localized. Item text is indented.
     return doc.lines.map((line) => {

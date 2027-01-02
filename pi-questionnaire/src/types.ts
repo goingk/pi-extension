@@ -94,7 +94,7 @@ export type QuestionnaireError =
   | 'label_too_long'
 
 export type ValidationResult =
-  | { ok: true; questions: QuestionData[] }
+  | { ok: true; questions: QuestionData[]; args: QuestionParams }
   | { ok: false; error: QuestionnaireError; message: string; questions: QuestionData[] }
 
 // CSI/OSC/DCS/APC/SOS 及 8-bit 控制序列；先整体移除，避免 ESC 被删后残留 "[31m" 之类的文本。
@@ -178,8 +178,29 @@ export function validationHint(error: QuestionnaireError, index: number): string
   return `Question ${index + 1}. ${hints[error]}`
 }
 
+// Accept a single question without the array wrapper. Only fold an exact
+// trailing write-in placeholder when it cannot renumber any real choice.
+export function questionArgs(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const root = raw as Record<string, unknown>
+  const value = Object.hasOwn(root, 'questions') ? root.questions : root
+  const list = Array.isArray(value) ? value : [value]
+  if (list.length > MAX_QUESTIONS) return raw
+  if (!Array.isArray(value) && (!value || typeof value !== 'object' ||
+      !Object.hasOwn(value, 'question') || !Object.hasOwn(value, 'options'))) return raw
+  const questions = list.map(q => {
+    if (!Array.isArray(q?.options) || q.options.length <= MIN_OPTIONS || q.options.length > MAX_OPTIONS + 1) return q
+    const last = q.options.at(-1)
+    const label = last && typeof last === 'object' && Object.keys(last).length === 1 ? last.label : last
+    if (label !== 'Other' && label !== 'Type something.' && label !== CUSTOM_OPTION_LABEL) return q
+    return { ...q, options: q.options.slice(0, -1) }
+  })
+  return value === root ? { questions } : { ...root, questions }
+}
+
 /** 清洗并校验工具参数；不信任直接调用 execute 时传入的对象。 */
 export function normalizeAndValidate(raw: unknown): ValidationResult {
+  raw = questionArgs(raw)
   const input = raw && typeof raw === 'object' ? (raw as { questions?: unknown }) : {}
   const rawQuestions = Array.isArray(input.questions) ? input.questions : []
   if (rawQuestions.length === 0) return fail('no_questions', '问题列表不能为空（至少需要 1 题）')
@@ -265,5 +286,5 @@ export function normalizeAndValidate(raw: unknown): ValidationResult {
     }
     questions.push({ question, header, options, multiSelect: q.multiSelect === true })
   }
-  return { ok: true, questions }
+  return { ok: true, questions, args: raw as QuestionParams }
 }

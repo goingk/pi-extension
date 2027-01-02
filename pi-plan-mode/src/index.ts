@@ -55,48 +55,90 @@ function panel(ctx: Ctx, p: Plan | undefined, access: Permissions) {
   ])
 }
 const digest = (body: string) => createHash('sha256').update(body, 'utf16le').digest('hex')
-const started = 'Approved plan started. Get reapproval before changing goals, constraints or acceptance criteria.\n'
-const reuse = 'Use the last full plan_write body above. If missing or incomplete, call plan_read({}) first. If unavailable, pause and notify the user.'
+const startAction = 'Start approved plan.'
+const guard = 'Get reapproval before changing goals, constraints or acceptance criteria.\n'
+const started = 'Implement the approved plan. ' + guard
+const restored = 'Previously started plan. Do not restart it. ' + guard
+const reread = ' Read the current draft with plan_read({}) before revising.'
+const reuse = 'Use the last full plan_write body. If missing or incomplete, call plan_read({}). If unavailable, pause and notify the user.'
 
 // Persist a self-contained fallback. A partial document could silently omit a constraint.
-function launchNote(p: Plan) {
-  if (p.body.length <= 2700) return p.body
-  return 'Read the full plan via plan_read({}) before implementing. ' +
-    'If unavailable, pause and notify the user.'
+function launchNote(body: string | undefined, launching: boolean) {
+  const prefix = launching ? started : restored
+  if (body && body.length <= 2700) return prefix + body
+  const read = launching ? 'Read the full plan via plan_read({}) before implementing.'
+    : 'Before further work, read the full plan with plan_read({}).'
+  return prefix + read + ' If unavailable, pause and notify the user.'
 }
-const planningNote = 'Planning only. Investigate, discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria when relevant. Delegate only read-only research. Do not implement until the user approves and starts the plan.'
+const planningNote = 'Planning only. Discuss and draft a plan for review. Confirm key trade-offs and acceptance criteria as needed. Skip file searches for self-contained requests. Delegate only read-only research. Implementation tools may be hidden until launch. Do not implement until the user approves and starts the plan.'
 
-function contextNote(c: Ctx, p: Plan | undefined) {
+function contextNote(c: Ctx, p: Plan | undefined, launching = false) {
   const message = c.sessionManager.buildSessionProjection().messages
     .findLast((m: any) => m.role === 'custom' && m.customType === HISTORY) as any
   const token =
     !p || p.status === 'archived'
       ? 'off'
-      : [p.planId, writable(p) ? 'planning' : p.status, p.revision, p.approvalId, p.manualDraft].join(':')
+      : [p.planId, writable(p) ? 'planning' : p.status, p.revision, p.approvalId, p.manualDraft].join(':') +
+        (writable(p) && p.revisionDraft ? ':' + p.revisionDraft : '')
   if (message?.details?.token === token || (!message && token === 'off')) return
+  let revisionDraft: string | undefined
   let content = 'Planning ended. Do not auto-resume prior work.'
   if (p && p.status !== 'archived') {
-    if (p.status === 'running')
-      content = started + launchNote(p)
+    if (p.status === 'running') content = launchNote(p.body, launching)
     else if (writable(p)) {
       content = planningNote
       if (p.manualDraft === p.draftId)
         content += ' The user edited the plan. Call plan_read({}) first and preserve edits.'
+      else if (p.body && p.draftId === p.revisionDraft) {
+        revisionDraft = p.draftId
+        content += reread
+      }
     }
     else content = 'Approved and saved. Await user start before implementing or delegating.'
   }
-  const bodyHash = p?.status === 'running' && p.body.length > reuse.length ? digest(p.body) : undefined
-  return { customType: HISTORY, display: false, details: { token, bodyHash }, content }
+  const bodyHash = p && (revisionDraft || (launching && p.status === 'running' && p.body.length > reuse.length))
+    ? digest(p.body) : undefined
+  return { customType: HISTORY, display: false, details: { token, bodyHash, revisionDraft }, content }
 }
 
 export default function planMode(pi: ExtensionAPI) {
   let busy = false
+  let pendingLaunch: string | undefined
+  let queuedPhase: string | undefined
+  // On the tested Go endpoint a new tool set invalidates the cached prompt
+  // prefix. Keep ordinary actions stable only for an approved implementation.
+  let implementing: string | undefined
+  pi.events?.on?.('pi:stable-tools', event => {
+    const req = event as { sessionId?: string; provider?: string; model?: string; enable?: () => void } | undefined
+    if (implementing && req?.sessionId === implementing && req.provider === 'opencode-go' &&
+        req.model === 'deepseek-v4.1-flash' && typeof req.enable === 'function') req.enable()
+  })
   const actionType = 'pw:plan:action:v2'
   // Pi sends custom messages to the model even when display is false. Retired
   // planning and launch instructions must not run in a newly unrestricted session.
-  pi.on('context', ({ messages }) => {
-    const filtered = messages.filter(m => m.role !== 'custom' ||
-      (m.customType !== 'pw:mode:v1' && m.customType !== 'pw:plan:action'))
+  pi.on('context', ({ messages }, ctx) => {
+    const filtered = messages.filter((m, i) => {
+      if (m.role !== 'custom') return true
+      if (m.customType === 'pw:mode:v1' || m.customType === 'pw:plan:action') return false
+      // The UI action triggers a turn. Omit it only when the full launch instruction follows.
+      if (m.customType !== actionType || m.content !== startAction) return true
+      const next = messages[i + 1]
+      return !(next?.role === 'custom' && next.customType === HISTORY &&
+        typeof next.content === 'string' && next.content.startsWith(started))
+    })
+    // An overflow retry can skip before_agent_start and run before Pi flushes
+    // the queued note. Only bridge that gap in the actual session projection.
+    if (queuedPhase) {
+      const p = current(ctx)
+      const note = contextNote(ctx, p)
+      if (note?.details.token !== queuedPhase) queuedPhase = undefined
+      else if (!filtered.some(m => m.role === 'custom' && m.customType === HISTORY &&
+        (m.details as { token?: string } | undefined)?.token === queuedPhase)) {
+        const content = p?.status === 'running' ? launchNote(undefined, false) : note.content
+        filtered.push({ role: 'custom', customType: HISTORY, content, display: false, timestamp: Date.now() })
+        return { messages: filtered }
+      }
+    }
     if (filtered.length !== messages.length) return { messages: filtered }
   })
   pi.on('context_with_system', ({ messages }, ctx) => {
@@ -112,14 +154,24 @@ export default function planMode(pi: ExtensionAPI) {
         projected[i] = { ...m, toolsAdded: m.toolsAdded.map(t => t.name === 'plan_read' ? { ...t, ...declaration } : t) }
       } else if (m.role === 'assistant') {
         for (const part of m.content) {
-          if (part.type === 'toolCall' && part.name === 'plan_write' && typeof part.arguments?.body === 'string')
+          if (part.type !== 'toolCall' || part.name !== 'plan_write') continue
+          // A body echoed alongside replace is the input snapshot, never a full write.
+          if (part.arguments?.replace !== undefined) last = undefined
+          else if (typeof part.arguments?.body === 'string')
             last = { id: part.id, body: part.arguments.body, saved: false }
         }
       } else if (m.role === 'toolResult' && m.toolName === 'plan_write' && last?.id === m.toolCallId) {
         last.saved = !m.isError
       } else if (m.role === 'custom' && m.customType === HISTORY && last?.saved) {
-        const hash = (m.details as { bodyHash?: string } | undefined)?.bodyHash
-        if (hash && digest(last.body) === hash) {
+        // Use the receipt captured at this point in history, never a later draft id.
+        const details = m.details as { bodyHash?: string; revisionDraft?: string } | undefined
+        if (!details?.bodyHash || digest(last.body) !== details.bodyHash) continue
+        if (m.content === planningNote + reread && details.revisionDraft) {
+          const content = planningNote + ' Revise the last full plan_write body with baseDraft ' +
+            JSON.stringify(details.revisionDraft) + '.'
+          projected ??= messages.slice()
+          projected[i] = { ...m, content }
+        } else if (m.content === launchNote(last.body, true)) {
           projected ??= messages.slice()
           projected[i] = { ...m, content: started + reuse }
         }
@@ -134,6 +186,7 @@ export default function planMode(pi: ExtensionAPI) {
   }
   const access = permissions(pi)
   function refresh(c: Ctx, p?: Plan) {
+    implementing = p?.status === 'running' && p.approved ? sid(c) : undefined
     access.refresh(c, locked(p), !!p && p.status !== 'archived', writable(p))
   }
   function refreshView(c: Ctx, p?: Plan) {
@@ -145,14 +198,21 @@ export default function planMode(pi: ExtensionAPI) {
     }
   }
   function put(c: Ctx, p: Plan) {
+    pendingLaunch = undefined
     p.owner = sid(c)
     saveState(pi, c, PLAN, p)
     refreshView(c, p)
   }
-  const restore = (_: unknown, c: Ctx) => refreshView(c, current(c))
+  const restore = (_: unknown, c: Ctx) => {
+    queuedPhase = undefined
+    refreshView(c, current(c))
+  }
   pi.on('session_start', restore)
   pi.on('session_tree', restore)
   pi.on('session_shutdown', (_e, c) => {
+    implementing = undefined
+    queuedPhase = undefined
+    pendingLaunch = undefined
     if (c.mode === 'tui') updatePanel(c, 'plan', [])
   })
   pi.on('input', (e, c) => {
@@ -174,14 +234,25 @@ export default function planMode(pi: ExtensionAPI) {
       access.filterSkills(c, options.skills)
       options.skills = options.skills.filter((s) => access.skill(s.name))
     }
-    const note = contextNote(c, p)
-    if (note) return { message: note }
+    const launching = !!pendingLaunch && pendingLaunch === p?.approvalId
+    pendingLaunch = undefined
+    const queued = queuedPhase
+    queuedPhase = undefined
+    const note = contextNote(c, p, launching)
+    if (note && (launching || note.details.token !== queued)) return { message: note }
   })
   pi.on('session_compact', (_e, c) => {
     const p = current(c)
     refresh(c, p)
+    // Pi can compact during prompt preparation. Non-triggering messages then
+    // queue until that hook finishes and aren't in the session projection yet.
+    queuedPhase = undefined
+    if (p?.status === 'running' && pendingLaunch && pendingLaunch === p.approvalId) return
     const note = contextNote(c, p)
-    if (note) pi.sendMessage(note, { triggerTurn: false })
+    if (note) {
+      pi.sendMessage(note, { triggerTurn: false })
+      queuedPhase = note.details.token
+    }
   })
   attachTools(pi, current, put, access)
   function inspect(p: Plan, c: Ctx, readOnly = false) {
@@ -226,8 +297,9 @@ export default function planMode(pi: ExtensionAPI) {
       return
     }
     put(c, { ...p, owner: sid(c), status: 'running', handoff: undefined })
+    pendingLaunch = p.approvalId
     try {
-      request('Start approved plan v' + p.revision + '.', '开始执行已批准的方案 v' + p.revision)
+      request(startAction, '开始执行已批准的方案 · 批准稿 #' + p.revision)
     } catch {
       put(c, { ...p, status: 'saved', handoff: undefined })
       throw Error('未能发送启动请求。方案已保存，请重新启动。')

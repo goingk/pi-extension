@@ -1,4 +1,6 @@
 const phrases: Record<string, string> = {
+  'refsOnly requires nonempty refs': 'refsOnly 需要至少一个工作引用',
+  'refsOnly requires a role with read': 'refsOnly 需要角色拥有内置 read 权限',
   'Work reference removed or outside this branch': '工作引用已移除或不属于当前分支',
   'Cyclic work reference': '工作引用形成循环',
   'Invalid work index': '工作索引无效',

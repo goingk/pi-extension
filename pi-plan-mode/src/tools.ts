@@ -12,6 +12,10 @@ const strict = { additionalProperties: false }
 const status = T.Optional(T.Enum(['draft', 'ready']))
 const baseDraft = T.String({ minLength: 1 })
 const writeParams = T.Object({
+  replace: T.Optional(T.Array(T.Object({
+    old: T.String({ minLength: 1, maxLength: MAX_BODY }),
+    new: T.String({ maxLength: MAX_BODY }),
+  }, strict), { minItems: 1, maxItems: 6 })),
   body: T.Optional(T.String({ minLength: 1, maxLength: MAX_BODY })),
   baseDraft: T.Optional(baseDraft),
   status,
@@ -23,18 +27,23 @@ const readParams = T.Object({
   pattern: T.Optional(T.String({ maxLength: 600 })),
 }, strict)
 
+function readDescription(allowed: readonly string[]) {
+  const read = '{} reads plan and baseDraft.'
+  if (!allowed.length) return read
+  const search = allowed.filter(view => view !== 'ls').map(view => view === 'find' ? 'find (glob)' : 'grep (regex)')
+  return read + ' Only investigate if needed (path defaults to cwd).' +
+    (search.length ? ' Require pattern only for ' + search.join(' and ') + '.' : '')
+}
+
 // Project only the request schema. Execution always checks readParams and live permissions.
 export function readDeclaration(plan: Plan | undefined, access: Permissions) {
   const allowed = writable(plan) ? views.filter(view => access.investigation(view)) : []
-  const read = '{} reads plan and baseDraft.'
-  if (!allowed.length) return { description: read, parameters: T.Object({}, strict) }
-  const search = allowed.filter(view => view !== 'ls').map(view => view === 'find' ? 'find (glob)' : 'grep (regex)')
-  const description = read + ' Planning views use path (default cwd).' +
-    (search.length ? ' Pattern required for ' + search.join(' and ') + '.' : '')
+  const description = readDescription(allowed)
+  if (!allowed.length) return { description, parameters: T.Object({}, strict) }
   const { path, pattern } = readParams.properties
   return {
     description,
-    parameters: T.Object({ view: T.Optional(T.Enum(allowed)), path, ...(search.length ? { pattern } : {}) }, strict),
+    parameters: T.Object({ view: T.Optional(T.Enum(allowed)), path, ...(allowed.some(view => view !== 'ls') ? { pattern } : {}) }, strict),
   }
 }
 
@@ -46,7 +55,18 @@ function checked<S extends TSchema>(schema: S, args: unknown): Static<S> {
   }
   return args
 }
-const prepareRead = (args: unknown) => checked(readParams, args)
+const patternHelp = {
+  ls: 'Omit pattern for ls. Use plan_read({"view":"ls","path":"."})',
+  find: 'Supply a glob pattern. Try plan_read({"view":"find","pattern":"*.ts"})',
+  grep: 'Supply a regex pattern. Try plan_read({"view":"grep","pattern":"TODO"})',
+}
+function prepareRead(args: unknown) {
+  const { view, pattern } = (args ?? {}) as { view?: unknown; pattern?: unknown }
+  if ((view === 'ls' || view === 'find' || view === 'grep') && pattern !== undefined &&
+      (typeof pattern !== 'string' || pattern.length > 600))
+    throw Error(patternHelp[view])
+  return checked(readParams, args)
+}
 const prepareWrite = (args: unknown) => checked(writeParams, args)
 
 type Display = { uiText: string; source?: 'body' | 'output' }
@@ -152,8 +172,8 @@ export function attachTools(
     exposure: 'model-only',
     executionMode: 'sequential',
     description:
-      'Write full Markdown (default draft). After first write use latest baseDraft. ' +
-      'Set ready for review once questions are resolved. Omit body only for unchanged submission.',
+      'Full Markdown body or replace (unique, nonoverlapping exact text, omit body). ' +
+      'Use latest baseDraft after first write. For review include status=ready in the same call. Omit edits if unchanged.',
     parameters: writeParams,
     prepareArguments: prepareWrite,
     renderCall: (args) => new Text(args.status === 'ready' ? '提交方案审阅' : '写入方案草稿', 0, 0),
@@ -167,7 +187,7 @@ export function attachTools(
     label: '查阅方案',
     prepareLoadout,
     exposure: 'model-only',
-    description: '{} reads plan and baseDraft. Planning views use path (default cwd). Pattern required for find (glob) and grep (regex).',
+    description: readDescription(views),
     parameters: readParams,
     prepareArguments: prepareRead,
     renderCall: () => new Text('查阅方案', 0, 0),
@@ -183,13 +203,13 @@ export function attachTools(
       if (!writable(p) || !access.investigation(view)) throw Error(view + ' denied during planning')
       const path = root || '.'
       if (view === 'ls') {
-        if (pattern !== undefined) throw Error('ls does not accept a pattern')
+        if (pattern?.trim()) throw Error(patternHelp.ls)
         const text = (await createLsTool(ctx.cwd).execute(callId, { path, limit: 100 }, signal)).content
           .map((c) => (c.type === 'text' ? c.text : ''))
           .join('\n')
         return result(text, '目录 · ' + path, 'output')
       }
-      if (!pattern?.trim()) throw Error('Supply a search pattern')
+      if (!pattern?.trim()) throw Error(patternHelp[view])
       const tool = view === 'find' ? createFindTool(ctx.cwd) : createGrepTool(ctx.cwd)
       const extra = view === 'grep' ? { glob: access.grepGlob(ctx, path) } : {}
       const text = (await tool.execute(callId, { path, pattern, limit: 60, ...extra }, signal)).content

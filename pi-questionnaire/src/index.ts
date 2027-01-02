@@ -2,7 +2,6 @@ import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-codi
 import {
   type ExecutionOutcome,
   type QuestionnaireDetails,
-  type QuestionParams,
   QuestionParamsSchema,
   normalizeAndValidate,
   validationHint,
@@ -91,7 +90,7 @@ export default function askUserQuestionExtension(pi: ExtensionAPI): void {
       // Validate before Pi can coerce option labels or a string-valued multiSelect.
       const parsed = normalizeAndValidate(raw)
       if (!parsed.ok) throw Error(validationHint(parsed.error, parsed.questions.length))
-      return raw as QuestionParams
+      return parsed.args
     },
 
     async execute(toolCallId, params, signal, _onUpdate, ctx) {

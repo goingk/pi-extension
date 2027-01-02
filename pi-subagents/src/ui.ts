@@ -53,7 +53,7 @@ function details(task: TaskView) {
     `模型  ${task.model || '待确定'}  ·  思考  ${task.thinking || '待确定'}`,
     ...(task.tools ? [
       `Shell  ${shell ? '允许（可写文件）' : '未授权'}  ·  内置写入  ${files?.join('、') || '未授权'}`,
-      `工具  ${task.tools.join('、') || '无'}`,
+      `工具  ${task.tools.join('、') || '无'}${task.refsOnly ? '（仅限已派发的工作引用）' : ''}`,
     ] : ['工具权限  待确定']),
     ...(task.error ? [`错误  ${localize(task.error)}`] : []),
     ...(task.workWarning ? [localize(task.workWarning)] : []),
@@ -325,7 +325,7 @@ export function createUI(pi: ExtensionAPI, api: PanelAPI) {
 }
 
 export const toolInfo: Record<string, string> = {
-  spawn_agent: '按角色异步派发子任务',
+  spawn_agent: '按角色派发子任务',
   list_agents: '查看角色、子任务和完整报告',
   followup_agent: '补充指令或续接已完成的子任务',
   wait_agent: '等待子任务并领取报告',
@@ -334,6 +334,7 @@ export const toolInfo: Record<string, string> = {
 }
 
 const fields: Record<string, string> = {
+  wait: '等待报告', waitUnavailable: '已派发，未能同步领取报告', queuePaused: '队列暂停，请检查配置',
   id: '任务 ID', ids: '任务 ID', role: '角色', task: '任务', run: '轮次', state: '状态',
   message: '指令', messageId: '消息 ID', delivery: '投递状态', messages: '消息',
   mode: '等待方式', timeout: '超时（毫秒）', timedOut: '已超时', cancelled: '已取消',
@@ -341,7 +342,7 @@ const fields: Record<string, string> = {
   persistent: '持久化', roles: '角色', tasks: '子任务', errors: '错误', error: '错误',
   name: '名称', description: '简介', tools: '工具', model: '模型', thinking: '思考等级',
   concurrency: '并发上限', total: '总计', activity: '活动', version: '角色版本',
-  refs: '工作引用', offlineRefs: '离线引用', versions: '引用版本', workWarning: '修订提醒',
+  refs: '工作引用', refsOnly: '仅限工作引用', offlineRefs: '离线引用', versions: '引用版本', workWarning: '修订提醒',
   createdAt: '创建时间', updatedAt: '更新时间', startedAt: '开始时间', endedAt: '结束时间',
 }
 const values: Record<string, string> = {

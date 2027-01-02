@@ -183,11 +183,12 @@ test('Pi SDK 派发、等待、同一 ID 续接和切换会话后自动恢复', 
     },
     (ctx) => {
       reports.push(latest(ctx).results[0].result)
-      assert.ok(!getCurrentTools(ctx.messages).some(t => t.name === 'stop_agent'))
+      assert.ok(!getCurrentTools(ctx.messages).some(t => t.name === 'stop_agent' || t.name === 'wait_agent'))
       return tool('followup_agent', { id, message: '追加边界检查' })
     },
     (ctx) => {
       assert.equal(latest(ctx).run, 2)
+      assert.ok(getCurrentTools(ctx.messages).some(t => t.name === 'wait_agent'))
       return tool('wait_agent', { ids: [id], mode: 'all', timeout: 5000 })
     },
     (ctx) => {
@@ -501,6 +502,59 @@ test('真实共享目录中的五步委派和可选规划模式集成', { timeou
   assert.deepEqual(errors, [])
 })
 
+test('Pi SDK 仅在子会话仍可见相同完整索引时省去续接副本', async t => {
+  const { runtime, agentDir, worker, reply, execute } = await fixture(t, 'print')
+  const { SessionManager } = await import('@earendil-works/pi-coding-agent')
+  const { workRef } = await import('../src/work-refs.ts')
+  const sm = runtime.session.sessionManager
+  const owner = sm.getSessionId()
+  const group = 'test'
+  const publish = (title: string) => sm.appendCustomEntry('work:index:v1', {
+    pw: 1, owner, value: { group, items: [{ id: 'A', title, revision: 1 }] },
+  })
+  const requests: string[][] = []
+  const probe = (ctx: TranscriptContext) => {
+    requests.push(ctx.messages.filter(m => m.role === 'user').map(m => JSON.stringify(m.content)))
+    return reply('done')
+  }
+  worker.setResponses(Array(8).fill(probe))
+  publish('original')
+  const { id } = await execute('spawn_agent', { role: 'Explorer', task: 'inspect', refs: [workRef(group, 'A')] })
+  const wait = async () => {
+    const row = (await execute('wait_agent', { ids: [id], timeout: 5000 })).results[0]
+    assert.equal(row?.state, 'completed', JSON.stringify(row))
+  }
+  const more = async (message: string) => {
+    await execute('followup_agent', { id, message })
+    await wait()
+    return requests.at(-1)!.at(-1)!
+  }
+  await wait()
+  assert.match(requests[0][0], /Work index/)
+  assert.doesNotMatch(await more('again'), /Work index/)
+  assert.match(requests[1].at(-1)!, /again/)
+  assert.doesNotMatch(await more('third'), /Work index/)
+  assert.equal(requests[2].filter(text => text.includes('Work index')).length, 1)
+  const file = join(agentDir, 'subagents', 'state', owner, 'tasks.json')
+  const childPath = JSON.parse(readFileSync(file, 'utf8')).tasks[0].childFile
+  const child = SessionManager.open(childPath)
+  const users = child.getBranch().filter(e => e.type === 'message' && e.message.role === 'user')
+  assert.equal(users.filter(e => JSON.stringify(e).includes('Work index')).length, 3)
+  child.appendCompaction('summary without work details', null, 500)
+  assert.match(await more('after compaction'), /Work index/)
+  const edited = SessionManager.open(childPath)
+  const last = edited.getBranch().findLast(e => e.type === 'message' && e.message.role === 'user')!
+  edited.appendContextEdit(last.id, { content: 'index removed externally' })
+  assert.match(await more('after context edit'), /Work index/)
+  const roleFile = join(agentDir, 'subagents', 'Explorer.md')
+  writeFileSync(roleFile, readFileSync(roleFile, 'utf8').replace('tools: [read]', 'tools: []'))
+  assert.match(await more('permission change'), /No read access/)
+  publish('revised')
+  assert.match(await more('changed'), /revised/)
+  publish('original')
+  assert.match(await more('reverted'), /original/)
+})
+
 test('Pi SDK 工作引用错误与交接保持英文，终端标签和嵌套错误显示中文', { timeout: 20_000 }, async t => {
   const { runtime, agentDir, planner, worker, reply, tool, getCurrentTools, errors } = await fixture(t, 'rpc')
   const { workRef } = await import('../src/work-refs.ts')
@@ -509,16 +563,16 @@ test('Pi SDK 工作引用错误与交接保持英文，终端标签和嵌套错�
   const owner = sm.getSessionId()
   const dir = join(agentDir, 'task-details', owner)
   mkdirSync(dir, { recursive: true })
-  const raw = '# 任务详情\n\n## 必须遵守\nKeep input intact.\n## 实现建议\n## 验收细节\n'
+  const raw = '# 任务详情\n\n## 必须遵守\nKeep input intact.\n## 实现建议\nOther section.\n## 验收细节\n'
   const hash = createHash('sha256').update(raw).digest('hex')
   const file = join(dir, hash + '.md')
   writeFileSync(file, 'corrupted')
   const group = 'demo'
   const ref = workRef(group, 'A')
-  const detail = { revision: 1, hash, counts: { constraints: 1, suggestions: 0, acceptance: 0 }, refs: [] }
+  const detail = { revision: 1, hash, counts: { constraints: 1, suggestions: 1, acceptance: 0 }, refs: [] }
   const items = [{ id: 'A', title: 'Check input', revision: 1, detail }]
   sm.appendCustomEntry('work:index:v1', { pw: 1, owner, value: { group, items } })
-  const spawn = (key: string) => tool('spawn_agent', { role: 'Explorer', task: 'Inspect', refs: [key] })
+  const spawn = (key: string) => tool('spawn_agent', { role: 'Explorer', task: 'Inspect', refs: [key], refsOnly: true })
   const failures: string[] = []
   const capture = (ctx: TranscriptContext) => {
     const result = ctx.messages.findLast(m => m.role === 'toolResult')
@@ -533,8 +587,13 @@ test('Pi SDK 工作引用错误与交接保持英文，终端标签和嵌套错�
       assert.ok(user)
       const text = typeof user.content === 'string' ? user.content : user.content.map(c => c.type === 'text' ? c.text : '').join('')
       child.push(text)
+      assert.deepEqual(getCurrentTools(ctx.messages).map(t => t.name), ['read'])
+      assert.match(JSON.stringify(ctx.messages), /Only assigned work sections/)
       const index = JSON.parse(text.split('\n').find(line => line.startsWith('{"index":'))!).index[0]
-      return tool('read', { path: index.path, ...index.ranges.constraints })
+      assert.equal(index.ref, ref)
+      assert.deepEqual(index.counts, { constraints: 1, suggestions: 1 })
+      assert.ok(!index.path && !index.ranges && !text.includes(hash))
+      return tool('read', { path: index.ref + '/constraints' })
     },
     ctx => {
       const result = ctx.messages.findLast(m => m.role === 'toolResult')
@@ -578,6 +637,7 @@ test('Pi SDK 工作引用错误与交接保持英文，终端标签和嵌套错�
   assert.equal(child.length, 2)
   assert.match(child[0], /Work index/)
   assert.match(child[1], /Keep input intact/)
+  assert.doesNotMatch(child[1], /Other section|more lines in file/)
   assert.doesNotMatch(child.join('\n').replaceAll(JSON.stringify(file), ''), /[\p{Script=Han}]/u)
   assert.equal(readFileSync(file, 'utf8'), raw)
   assert.deepEqual(errors, [])

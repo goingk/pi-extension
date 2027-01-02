@@ -12,10 +12,52 @@ import { todoCommand } from './menu.ts'
 
 const COMPLETIONS = ['show', 'add', 'done', 'history', 'archive', 'clear', 'menu', 'help']
 
+// Omit verbatim echoes only while the corresponding call is still visible.
+// Keep IDs, titles (including generated-ID mappings), version, progress and warnings.
+function projectReceipts(pi: ExtensionAPI) {
+  pi.on('context_with_system', ({ messages }) => {
+    const calls = new Map<string, { name: string; args: Record<string, unknown> }>()
+    let projected: typeof messages | undefined
+    for (const [i, m] of messages.entries()) {
+      if (m.role === 'assistant') {
+        for (const part of m.content) {
+          if (part.type === 'toolCall' && ['todo_create', 'todo_status', 'todo_edit'].includes(part.name))
+            calls.set(part.id, { name: part.name, args: part.arguments })
+        }
+        continue
+      }
+      if (m.role !== 'toolResult' || m.isError || m.content.length !== 1 || m.content[0].type !== 'text') continue
+      const call = calls.get(m.toolCallId)
+      if (!call?.args || call.name !== m.toolName) continue
+      calls.delete(m.toolCallId)
+      const rows = call.name === 'todo_create' ? call.args.tasks : call.args.changes ?? [call.args]
+      if (!Array.isArray(rows)) continue
+      let receipt
+      try { receipt = JSON.parse(m.content[0].text) } catch { continue }
+      if (receipt?.ok !== true || !Array.isArray(receipt.applied) || receipt.applied.length !== rows.length) continue
+      let changed = false
+      for (const [j, row] of receipt.applied.entries()) {
+        const input = rows[j]
+        if (!row?.id || !input || (input.id ?? row.id) !== row.id || row.truncated) continue
+        for (const key of ['goal', 'reason', 'evidence']) {
+          if (typeof row[key] !== 'string' || input[key] !== row[key]) continue
+          delete row[key]
+          changed = true
+        }
+      }
+      if (!changed) continue
+      projected ??= messages.slice()
+      projected[i] = { ...m, content: [{ ...m.content[0], text: JSON.stringify(receipt) }] }
+    }
+    if (projected) return { messages: projected }
+  })
+}
+
 export default function todoExtension(pi: ExtensionAPI): void {
   // 复制分叉时恢复详情副本的通用钩子需要先注册，确保随后待办恢复时详情文件已经就绪。
   registerCopyHooks(pi, errorZh)
   registerSource(pi, 'todo')
+  projectReceipts(pi)
   const available = registerTools(pi)
   // Only project declarations. Keep execution permissions and nested reads intact,
   // including the handoff lookup performed inside the first todo_create.
@@ -26,9 +68,17 @@ export default function todoExtension(pi: ExtensionAPI): void {
     // Models may check feasibility before creating anything. Advertise the next
     // step without loading its schema or promising a permission the host denied.
     const allowed = new Set(getCurrentTools(messages).map(tool => tool.name))
+    if (ctx.model && allowed.has('todo_create') && available('todo_create')) {
+      let stable = false
+      pi.events?.emit?.('pi:stable-tools', {
+        sessionId: ctx.sessionManager.getSessionId(), provider: ctx.model.provider, model: ctx.model.id,
+        enable: () => { stable = true },
+      })
+      if (stable) return
+    }
     const next = [...targeted].filter(name => allowed.has(name) && available(name))
-      .map(name => name === 'todo_status' ? 'todo_status (atomic batch completion of dependent tasks, prerequisites first)' : name)
-    const hint = next.length ? ' Under initial permissions, tools available after creation include ' + next.join(', ') + '.' : ''
+      .map(name => name === 'todo_status' ? 'todo_status (batch completion, prerequisites first)' : name)
+    const hint = next.length ? ' After creation if allowed: ' + next.join(', ') + '.' : ''
     return { messages: messages.map(m => {
       if (m.role !== 'system' || (!m.toolsAdded && !m.toolsRemoved)) return m
       const { toolsAdded, toolsRemoved, ...rest } = m

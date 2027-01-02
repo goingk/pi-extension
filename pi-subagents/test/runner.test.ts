@@ -97,7 +97,7 @@ test('Pi SDK blocks every first write in a batch and injects the applicable rule
   assert.deepEqual(delivered, ['FIRST'])
   assert.match(requests[0], /ROLE-FIRST/)
   assert.match(requests[0], /ROOT-RULE/)
-  assert.doesNotMatch(requests[0], /SRC-RULE|GLOBAL|OUTSIDE|spawn_agent/)
+  assert.doesNotMatch(requests[0], /SRC-RULE|GLOBAL|OUTSIDE|spawn_agent|Work index details/)
   assert.match(requests[1], /Subtree rules from .*AGENTS\.md/)
   assert.equal(readFileSync(target, 'utf8'), 'OK')
   assert.equal(existsSync(join(opts.cwd, 'src/y')), false)
@@ -211,6 +211,163 @@ test('only a selected extension tool is loaded, and ctx.executeTool cannot reach
   assert.match(result, /REPORT /)
   assert.doesNotMatch(result, /UNAUTHORIZED/)
   assert.equal(existsSync(join(opts.cwd, 'denied.txt')), false)
+})
+
+for (const refsOnly of [false, true]) test('native work reads preserve policy and section limits, refsOnly=' + refsOnly, async t => {
+  const { temp, opts, fake } = await fixture(t)
+  const extension = join(temp, 'policy', 'index.ts')
+  mkdirSync(join(temp, 'policy'))
+  writeFileSync(extension, [
+    'export default function(pi) {',
+    "  pi.registerTool({name:'probe', label:'test', description:'test', parameters:{type:'object',properties:{}},",
+    "    execute: async () => ({content: []})})",
+    "  pi.on('tool_call', e => {",
+    "    if (e.toolName !== 'read') return",
+    "    if (e.input.path.startsWith('work:')) throw Error('unresolved path')",
+    "    if (e.input.path.endsWith('detail.md') && e.input.offset === 3) return {block:true,reason:'policy denied'}",
+    "    if (e.input.path.endsWith('detail.md') && !Object.isFrozen(e.input)) throw Error('mutable range')",
+    '  })',
+    '}',
+  ].join('\n'))
+  opts.pi.getAllTools = () => [{ name: 'probe', exposure: 'direct', sourceInfo: { path: extension, scope: 'user' } }] as ToolInfo[]
+  opts.refsOnly = refsOnly
+  opts.role.tools = ['read', 'ls', 'ext:policy/probe']
+  const file = join(opts.cwd, 'src', 'detail.md')
+  writeFileSync(file, 'OUTSIDE-ONE\nIN-RANGE\nDENIED\nOUTSIDE-TWO\n')
+  const ref = 'work:' + 'a'.repeat(32)
+  const path = ref + '/constraints'
+  opts.currentWork = key => key === ref ? {
+    ref, title: 'test', id: 'A', revision: 1, version: 'v1', offline: true, path: file,
+    ranges: { constraints: { offset: 2, limit: 1 }, suggestions: { offset: 3, limit: 1 } },
+  } : undefined
+  const calls: Parameters<typeof fauxToolCall>[1][] = [
+    { path, offset: 1, limit: 200 }, { path: ref + '/suggestions' }, { path: ref + '/acceptance' },
+    { path: path + '/../suggestions' }, { path: path.replace('a', 'b') }, { path, offset: 4 },
+    { path, limit: -1 }, { path, offset: 0 }, { path, offset: -1 }, { path: 'src/AGENTS.md' },
+  ]
+  const results: { error: boolean; text: string }[] = []
+  fake.setResponses([
+    context => {
+      const system = JSON.stringify(context.messages.filter(m => m.role === 'system'))
+      assert.match(system, /reuse visible reads of the same ref\/version.*<ref>\/<counts key>/)
+      assert.match(system, /Report missing criteria as unverified/)
+      assert.match(system, refsOnly ? /Only assigned work sections/ : /Search files only for project work/)
+      assert.match(system, /APP-RULE/)
+      assert.deepEqual(declared(context).sort(), refsOnly ? ['read'] : ['ls', 'probe', 'read'])
+      const read = getCurrentTools(context.messages).find(tool => tool.name === 'read')!
+      if (refsOnly) {
+        assert.match(read.description, /No files or directories/)
+        const pattern = new RegExp((read.parameters as any).properties.path.pattern)
+        assert.ok(pattern.test(path) && !pattern.test('README.md'))
+      } else assert.doesNotMatch(read.description, /No files or directories/)
+      return answer(calls.map(input => fauxToolCall('read', input)))
+    },
+    context => {
+      for (const m of context.messages) if (m.role === 'toolResult')
+        results.push({ error: m.isError, text: JSON.stringify(m.content) })
+      return answer('done')
+    },
+  ])
+  const runner = await createRunner(opts)
+  t.after(() => runner.dispose())
+  assert.equal(await runner.run('check'), 'done')
+  assert.deepEqual(results.map(r => r.error), [false, true, true, true, true, true, true, false, true, refsOnly])
+  assert.deepEqual(results[7], results[0])
+  assert.match(results[0].text, /IN-RANGE/)
+  assert.doesNotMatch(results[0].text, /OUTSIDE|DENIED|more lines/)
+  assert.match(results[1].text, /policy denied/)
+  assert.match(results.at(-1)!.text, refsOnly ? /assigned work ref/ : /SRC-RULE/)
+})
+
+test('work lookup and native read failures do not send backing paths to the child', async t => {
+  const { opts, fake } = await fixture(t)
+  opts.role.tools = ['read']
+  const path = join(opts.cwd, 'missing-private-backing-file.md')
+  const ref = 'work:' + 'c'.repeat(32)
+  const read = () => answer(fauxToolCall('read', { path: ref + '/constraints' }))
+  let lookups = 0
+  opts.currentWork = () => {
+    if ([1, 3].includes(++lookups)) throw Error('ENOENT ' + path)
+    return { ref, title: 'test', id: 'C', revision: 1, version: 'v1', offline: false, path,
+      ranges: { constraints: { offset: 1, limit: 1 } } }
+  }
+  fake.setResponses([read(), read(), read(), context => {
+    const results = context.messages.filter(m => m.role === 'toolResult')
+    assert.equal(results.length, 3)
+    for (const r of results) {
+      assert.ok(r.isError)
+      assert.doesNotMatch(JSON.stringify(r), /missing-private-backing-file/)
+      assert.match(JSON.stringify(r.content), /Work details unavailable/)
+    }
+    return answer('blocked')
+  }])
+  const runner = await createRunner(opts)
+  t.after(() => runner.dispose())
+  assert.equal(await runner.run('read'), 'blocked')
+  assert.equal(lookups, 5)
+})
+
+test('oversized work lines report an unread section without exposing the native shell fallback', async t => {
+  const { opts, fake } = await fixture(t)
+  opts.role.tools = ['read']
+  const path = join(opts.cwd, 'private-backing-file.md')
+  writeFileSync(path, 'BEFORE\n' + '文'.repeat(18000) + '\nLAST\nAFTER\n')
+  const ref = 'work:' + 'e'.repeat(32)
+  opts.currentWork = () => ({
+    ref, path, title: 'test', id: 'E', revision: 1, version: 'v1', offline: false,
+    ranges: { constraints: { offset: 2, limit: 2 } },
+  })
+  const alias = ref + '/constraints'
+  fake.setResponses([
+    answer([fauxToolCall('read', { path: alias }), fauxToolCall('read', { path: alias, limit: 1 })]),
+    context => {
+      const results = context.messages.filter(m => m.role === 'toolResult')
+      assert.equal(results.length, 2)
+      for (const result of results) {
+        assert.ok(result.isError)
+        assert.match(JSON.stringify(result.content), /Report the unread section to the parent/)
+        assert.doesNotMatch(JSON.stringify(result), /private-backing-file|bash|sed -n|文|LAST|AFTER/)
+      }
+      return answer('blocked')
+    },
+  ])
+  const runner = await createRunner(opts)
+  t.after(() => runner.dispose())
+  assert.equal(await runner.run('read'), 'blocked')
+})
+
+test('large work section keeps native continuation offsets and suppresses the next section hint', async t => {
+  const { opts, fake } = await fixture(t)
+  const path = join(opts.cwd, 'long.md')
+  writeFileSync(path, 'BEFORE\n' + 'item\n'.repeat(2020) + 'LAST-ITEM\nAFTER\n')
+  const ref = 'work:' + 'd'.repeat(32)
+  opts.currentWork = () => ({
+    ref, path, title: 'test', id: 'D', revision: 1, version: 'v1', offline: false,
+    ranges: { acceptance: { offset: 2, limit: 2021 } },
+  })
+  const result = (context: TranscriptContext) => {
+    const m = context.messages.findLast(m => m.role === 'toolResult')
+    assert.ok(m && !m.isError && m.content[0].type === 'text')
+    return m.content[0].text
+  }
+  const alias = ref + '/acceptance'
+  fake.setResponses([
+    answer(fauxToolCall('read', { path: alias })),
+    context => {
+      const first = result(context)
+      assert.doesNotMatch(first, /BEFORE|LAST-ITEM|AFTER/)
+      const offset = Number(first.match(/Use offset=(\d+) to continue/)?.[1])
+      assert.equal(offset, 2002)
+      return answer(fauxToolCall('read', { path: alias, offset, limit: 200 }))
+    },
+    context => {
+      assert.equal(result(context), 'item\n'.repeat(20) + 'LAST-ITEM')
+      return answer('done')
+    },
+  ])
+  const runner = await createRunner(opts)
+  t.after(() => runner.dispose())
+  assert.equal(await runner.run('read'), 'done')
 })
 
 test('steering is delivered once, only while busy, and run waits for the final turn', async t => {

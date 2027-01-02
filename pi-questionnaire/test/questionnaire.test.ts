@@ -267,6 +267,27 @@ test('精简参数可混用字符串和对象，嵌套未知字段及类型错�
   ] }), /Question 2.*distinct labels/)
 })
 
+test('单题可省略包装，末尾重复的自填入口不改变选项编号，也不修改原始调用', () => {
+  const { tool } = registerTool()
+  const q = { question: '导出格式？', options: ['CSV', 'JSON'] }
+  for (const placeholder of ['Other', 'Type something.', { label: '自定义回答…' }]) {
+    const single = { ...q, options: [...q.options, placeholder] }
+    for (const input of [single, { questions: single }, { questions: [single] }]) {
+      assert.deepEqual(tool.prepareArguments(input), { questions: [q] })
+      assert.deepEqual(normalizeAndValidate(input), normalizeAndValidate({ questions: [q] }))
+      assert.equal(single.options.length, 3)
+    }
+  }
+  const full = { ...q, options: ['A', 'B', 'C', 'D', 'Other'] }
+  assert.ok(Value.Check(QuestionParamsSchema, tool.prepareArguments(full)))
+  for (const options of [
+    ['A', 'Other'], ['A', 'Other', 'B'], ['A', 'B', 'Next'], ['A', 'B', 'Other', 'Other'],
+    ['A', 'B', { label: 'Other', description: '实际选项' }], ['A', 'B', { label: 'Other', preview: '预览' }],
+  ]) assert.throws(() => tool.prepareArguments({ ...q, options }))
+  for (const raw of [{ ...q, extra: true }, { questions: q, options: q.options }, { ...q, multiSelect: 'false' }])
+    assert.throws(() => tool.prepareArguments(raw))
+})
+
 test('仅压缩配对的原始回执，裁剪、错误或脱敏后不从详情还原内容', () => {
   const { events } = registerTool()
   const project = events.get('context_with_system')!
@@ -283,10 +304,21 @@ test('仅压缩配对的原始回执，裁剪、错误或脱敏后不从详情�
   const receipt = { ...base, ...buildToolResult({ details: buildSubmitDetails(state), reason: 'submitted' }, questions, id) }
   const view = project({ messages: [call, receipt] }).messages[1]
   assert.equal(view.content[0].text, [
-    'Q' + id, '#1 "方案 A"', '#2 ["功能甲"]', '#3 Unanswered (no consent)',
+    '#1 "方案 A"', '#2 ["功能甲"]', '#3 Unanswered (no consent)',
     'Note: ' + JSON.stringify(state.notes[2]), 'Global note: 仅本次',
   ].join('\n'))
   assert.match(receipt.content[0].text, /选择哪个方案/)
+  assert.ok(receipt.content[0].text.includes('Q' + id + '#1'))
+  assert.equal(view.toolCallId, id)
+  const single = { questions: [questions[0]] }
+  const one = createQuestionnaireState(single.questions)
+  activateRow(one)
+  const pair = (key: string) => [
+    { ...call, content: [{ ...call.content[0], id: key, arguments: single }] },
+    { ...base, toolCallId: key, ...buildToolResult({ details: buildSubmitDetails(one), reason: 'submitted' }, single.questions, key) },
+  ]
+  const both = project({ messages: [...pair('a'), ...pair('b')] }).messages
+  assert.deepEqual([both[1], both[3]].map(m => [m.toolCallId, m.content[0].text]), [['a', '#1 "方案 A"'], ['b', '#1 "方案 A"']])
   for (const messages of [
     [receipt], [call, { ...receipt, isError: true }], [call, { ...receipt, toolCallId: 'other' }],
     [call, { ...receipt, content: [{ type: 'text', text: '已脱敏' }] }],
@@ -296,6 +328,27 @@ test('仅压缩配对的原始回执，裁剪、错误或脱敏后不从详情�
   const cancelled = { ...base, ...buildToolResult({ details: buildCancelDetails(state), reason: 'cancelled' }, questions, id) }
   assert.equal(project({ messages: [call, cancelled] }).messages[1].content[0].text, 'Cancelled. No answers or consent.')
   assert.doesNotMatch(JSON.stringify(cancelled), /仅本次|功能甲|暂缓/)
+})
+
+test('仅给超出预设选项的自填回答标明用户选择，未答备注保持独立', () => {
+  const project = registerTool().events.get('context_with_system')!
+  const questions = validQuestions()
+  const state = createQuestionnaireState(questions)
+  state.drafts[0].custom = '方案丙'
+  state.drafts[1] = { choice: null, selected: [0], custom: '批次号' }
+  state.notes[2] = '待确认'
+  const id = 'write-in'
+  const name = ASK_USER_QUESTION_TOOL_NAME
+  const call = { role: 'assistant', content: [{ type: 'toolCall', name, id, arguments: { questions } }] }
+  const receipt = { role: 'toolResult', toolName: name, toolCallId: id, isError: false,
+    ...buildToolResult({ details: buildSubmitDetails(state), reason: 'submitted' }, questions, id) }
+  const view = project({ messages: [call, receipt] }).messages[1]
+  assert.equal(view.content[0].text, [
+    '#1 User chose (incl. write-in) "方案丙"',
+    '#2 User chose (incl. write-in) ["功能甲","批次号"]',
+    '#3 Unanswered (no consent)', 'Note: 待确认',
+  ].join('\n'))
+  assert.doesNotMatch(receipt.content[0].text, /User chose/)
 })
 
 test('状态机：单选、多选、自定义、备注、审阅提交与取消', () => {

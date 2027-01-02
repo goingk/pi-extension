@@ -3,7 +3,9 @@ import { Value } from 'typebox/value'
 import { Text } from '@earendil-works/pi-tui'
 import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { plain, sections, validId } from './common/storage.ts'
-import { applyChanges, operation, readTodo, type TodoCtx } from './core.ts'
+import { taskRef } from './links.ts'
+import { hasLocalWork } from './work-refs.ts'
+import { applyChanges, ensureTodo, operation, readTodo, type TodoCtx } from './core.ts'
 import { StaleVersion } from './state.ts'
 import { errorZh, renderReadText, renderUpdateText, safeText } from './render.ts'
 import { STATUSES } from './types.ts'
@@ -53,7 +55,7 @@ const statusChange = T.Object({
 const statusParams = T.Object({
   ...T.Partial(statusChange).properties,
   changes: opt(T.Array(statusChange, batch)),
-  version: opt(T.Integer({ description: 'Required to replace or clear prior evidence.' })),
+  version: opt(T.Integer({ description: 'Omit unless replacing or clearing prior evidence.' })),
 }, { ...strict, minProperties: 1 })
 const editParams = T.Object({
   version: T.Integer(),
@@ -74,19 +76,29 @@ function prepareGet(args: unknown) {
     args = detail && !('section' in fields) ? { ...fields, section: 'all' } : fields
   }
   if (!Value.Check(getParams, args) || (!args.id && !args.ref))
-    throw Error('Invalid get arguments\nUse local id or ref from sources[].ref. For the list use todo_list({}).')
+    throw Error('Invalid get arguments\nUse id, or pass selfRef or sources[].ref as ref. For the list use todo_list({}).')
   return args
 }
 
-function checkVersion(version: unknown) {
-  if (version !== undefined && !Number.isSafeInteger(version))
+// A repeated list version is unambiguous only when every row supplies it.
+function normalizeVersion(args: any) {
+  if (args?.version !== undefined && !Number.isSafeInteger(args.version))
     throw Error('Invalid version')
+  const changes = args?.changes
+  if (!Array.isArray(changes) || changes.length > batch.maxItems ||
+      !changes.some(row => row && Object.hasOwn(row, 'version'))) return args
+  const version = changes[0]?.version
+  if (Object.hasOwn(args, 'version') || !Number.isSafeInteger(version) ||
+      !changes.every(row => row && typeof row === 'object' && !Array.isArray(row) &&
+        Object.hasOwn(row, 'version') && row.version === version))
+    throw Error('Invalid version. Supply one integer version at the top level.')
+  return { ...args, version, changes: changes.map(({ version, ...row }) => row) }
 }
 
 const statusUsage = 'Change status separately with todo_status({id,status}).'
 
 function prepareStatus(args: unknown) {
-  if (args && typeof args === 'object' && 'version' in args) checkVersion(args.version)
+  args = normalizeVersion(args)
   if (!Value.Check(statusParams, args) ||
       (args.changes ? Object.keys(args).some(k => k !== 'changes' && k !== 'version') : !args.id || !args.status)) {
     const [issue] = Value.Errors(statusParams, args)
@@ -123,7 +135,7 @@ function prepareCreate(args: unknown) {
 }
 
 function prepareEdit(args: any) {
-  checkVersion(args?.version)
+  args = normalizeVersion(args)
   if (!Array.isArray(args?.changes))
     throw Error('Missing changes\n' + (args?.status !== undefined ? statusUsage : 'Supply a non-empty changes array. Use todo_list({}) for existing IDs.'))
   if (!Value.Check(editParams, args)) {
@@ -161,9 +173,9 @@ function prepareEdit(args: any) {
 
 const descriptions = {
   todo_list: 'IDs, progress and version. Skip for known IDs.',
-  todo_get: 'Task by id (version, selfRef for handoff) or source by ref (sources[].ref). Pass both to verify link. Local section="all" includes details and evidence. Use applied/version after writes. Reread only on request or for missing data.',
-  todo_status: '{id,status} or ordered atomic changes. reason only if blocked. For completed omit evidence unless given an explicit result. Finish children first. Reopen via pending before edits.',
-  todo_create: 'Create/append pending tasks atomically. Separate id and title. Put parents and local dependsOn targets first.',
+  todo_get: 'Task by id or ref=selfRef (version, selfRef for handoff). Source by ref=sources[].ref. Add id to verify link. Local section="all" adds details and evidence. Use applied/version. Reread only on request or for missing data.',
+  todo_status: '{id,status} or batch changes atomically, prerequisites and children first. Skip in_progress for immediate completion. reason only if blocked. For completed omit evidence unless given a result. Reopen via pending.',
+  todo_create: 'Create/append pending tasks atomically without listing first. Separate id and title. Parents and dependsOn targets first.',
   todo_edit: 'Atomic patch by id or op=remove. Omit unchanged fields. Replace whole detail sections, [] clears.',
 }
 const info = {
@@ -243,7 +255,7 @@ function readHint({ message, ref, item, detailError }: ReadSummary, full: boolea
     const cancelled = item.parents?.find(parent => parent.status === 'cancelled')
     if (cancelled) hints.push('Reopen cancelled parent ' + cancelled.id + ' before handing off selfRef.')
     else if (item.status === 'cancelled') hints.push('Reopen before handing off selfRef.')
-    else if (item.refs?.length) hints.push('selfRef is for handoff.')
+    else if (item.refs?.length) hints.push('Use selfRef for handoff or local reads.')
   }
   if (closed)
     hints.push('Before editing, reopen with todo_status({id,status:"pending"}) and use its version.')
@@ -266,12 +278,14 @@ function modelRead(result: ReadSummary, showResults: boolean) {
 
 function recover(error: unknown, current?: string): never {
   if (!(error instanceof Error)) throw error
+  // File verification errors can include a private absolute path.
+  error.message = error.message.replace(/(work:[a-f0-9]{32} detail verification failed) [\s\S]*/, '$1')
   const message = error.message
   let tip = ''
   if (message === 'Unlinked ref')
     tip = 'For local details use todo_get({id:"...", section:"all"}) without ref. For linked sources use sources[].ref from todo_get({id:"..."}).'
   else if (/Work reference|work ref|detail verification failed/i.test(message))
-    tip = 'Use todo_get({id:"..."}) for linked sources[].ref. A selfRef requires its own id.'
+    tip = 'Use todo_get({id:"..."}) for linked sources[].ref. For local tasks use the current id.'
   else if (/Detail requires id|Unknown section/.test(message))
     tip = 'Use todo_list({}) for IDs, then todo_get({id:"...", section:"all"}) or pass a linked ref.'
   else if (/Missing version|Stale version/.test(message))
@@ -318,6 +332,40 @@ function read(pi: ExtensionAPI, ctx: TodoCtx, options: ReadOptions) {
   } catch (error) {
     recover(error)
   }
+}
+
+// A local alias must pass the same id-based permission hooks as an explicit read.
+// Never fall back to a direct read after a denied or stale nested call.
+async function readSelf(pi: ExtensionAPI, ctx: ExtensionToolContext, ref: string, section?: string) {
+  const { active, version } = ensureTodo(pi, ctx)
+  if (!active) return
+  const matches = active.tasks.filter(task => taskRef(active, task) === ref)
+  if (!matches.length) return
+  const [task] = matches
+  if (matches.length !== 1 || task.status === 'cancelled' ||
+      active.tasks.some(other => other !== task && other.id === task.id))
+    throw Error('Unlinked ref')
+  const { id } = task
+  if (!hasLocalWork(ctx, 'todo:' + active.listId, id, ref))
+    throw Error('Work reference removed or outside this branch ' + ref)
+  const sm = ctx.sessionManager
+  const session = sm.getSessionId()
+  const leaf = sm.getLeafId()
+  if (!ctx.executeTool) throw Error('Local task read unavailable')
+  const { result, isError } = await ctx.executeTool('todo_get', section ? { id, section } : { id })
+  if (isError || !result) throw Error('Local task read unavailable')
+  const block = result.content[0]
+  const details = result.details as ReadSummary | undefined
+  if (session !== sm.getSessionId() || leaf !== sm.getLeafId() ||
+      details?.version !== version || details.listId !== active.listId ||
+      details.item?.id !== id || details.item.ref !== ref || details.ref ||
+      block?.type !== 'text')
+    throw Error('Unlinked ref')
+  let data
+  try { data = JSON.parse(block.text) } catch { throw Error('Local task read unavailable') }
+  if (data?.version !== version || data.item?.id !== id || data.item.selfRef !== ref)
+    throw Error('Local task read unavailable')
+  return result
 }
 
 // Resolve at most one target through Pi's permission hooks. Active tools can
@@ -450,6 +498,14 @@ export function registerTools(pi: ExtensionAPI) {
     prepareArguments: prepareGet,
     async execute(_callId, args, _signal, _onUpdate, ctx) {
       const { id, ref, section } = prepareGet(args)
+      if (id === undefined && ref !== undefined) {
+        try {
+          const local = await readSelf(pi, ctx, ref, section)
+          if (local) return local
+        } catch (error) {
+          recover(error)
+        }
+      }
       return read(pi, ctx, section === 'all' ? { id, ref, detail: true } : { id, ref, section })
     },
     renderCall: (args) => new Text('读取待办 ' + safeText(args?.id ?? args?.ref), 0, 0),

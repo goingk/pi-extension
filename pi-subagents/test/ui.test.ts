@@ -127,6 +127,15 @@ test('详情支持长结果、中文窄屏及权限说明，Esc 逐级返回', a
   assert.deepEqual(f.calls, [])
 })
 
+test('仅核对引用的权限在详情可见', async t => {
+  const f = fixture(t, [{ ...task('1', 'running'), tools: ['read'], refsOnly: true }])
+  const open = f.open()
+  f.press(enter)
+  assert.match(f.text(), /read（仅限已派发的工作引用）/)
+  f.press(esc, esc)
+  await open
+})
+
 test('管理操作绑定指定 ID，防重复提交，失败保留输入并显示原因', async t => {
   const tasks = [task('1', 'running'), task('2', 'completed')]
   const f = fixture(t, tasks)

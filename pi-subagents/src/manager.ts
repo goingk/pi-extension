@@ -4,12 +4,14 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { defaultSettings, initConfig, readRoles, readSettings, writeSettings } from './config.ts'
 import { current, openStore, reason, type Round, type State, type Task } from './store.ts'
 import { expandWork, type Participant, type Resolved } from './work-refs.ts'
+import { handoff } from './handoff.ts'
 import type { Role, Runner, RunnerOptions, Settings, TaskView } from './contracts.ts'
 
 const refType = 'pi-subagents/owner-v1'
 const recoverable = (r: Round) => ['stopped', 'paused', 'interrupted', 'blocked', 'failed'].includes(r.state)
 const open = (r: Round) => ['running', 'stopping', 'queued'].includes(r.state)
-const view = ({ messages, order, notice, version, ...r }: Round): TaskView => ({ ...r })
+const view = (task: Task, { messages, order, notice, version, ...r } = current(task)): TaskView =>
+  ({ ...r, ...(task.refsOnly && { refsOnly: true }) })
 const ticket = (r: Round) => ({ id: r.id, run: r.run, state: r.state })
 const reportLimit = 4000
 const clip = (text: string, limit: number) => text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
@@ -42,16 +44,6 @@ interface Options {
   forget?: (id: string) => void
   update: () => void
   warn: (error: string) => void
-}
-function handoff(items: Resolved[], tools: string[], removed: string[] = []) {
-  const index = items.map(({ detail, ...item }) => ({ ...item, counts: detail?.counts }))
-  return [
-    'Work index (latest per ref, offline = disabled source)',
-    JSON.stringify({ index, removed }),
-    tools.includes('read')
-      ? 'Read details at path using line offsets and limits.'
-      : 'No read access.',
-  ].join('\n')
 }
 const versions = (items: Resolved[]): Record<string, string> =>
   Object.fromEntries(items.map((item) => [item.ref, item.version]))
@@ -287,7 +279,8 @@ export class Manager {
   controls() {
     const rounds = this.items().map(current)
     return new Map([
-      ['wait_agent', rounds.length > 0],
+      // Once every report is collected, list_agents still provides history.
+      ['wait_agent', rounds.some(r => open(r) || r.notice === 'pending')],
       ['followup_agent', rounds.some(r => ['queued', 'running', 'completed'].includes(r.state))],
       ['stop_agent', rounds.some(r => ['queued', 'running', 'paused', 'interrupted'].includes(r.state))],
       ['resume_agent', rounds.some(recoverable)],
@@ -299,14 +292,15 @@ export class Manager {
   roles() {
     return this.roleChoices().map(r => r.name)
   }
-  private role(name: string): Role {
+  private role(name: string, refsOnly = false): Role {
     const { roles, errors } = readRoles(this.root)
     const role = roles.find((r) => r.name === name)
     if (!role) throw new Error(['Unknown or invalid role ' + name, ...errors].join('\n'))
+    if (refsOnly && !role.tools.includes('read')) throw Error('refsOnly requires a role with read')
     return role
   }
   list() {
-    return this.items().map((t) => view(current(t)))
+    return this.items().map((t) => view(t))
   }
   inspect(id?: string, run?: number) {
     if (!id) {
@@ -323,19 +317,23 @@ export class Manager {
         errors: [...errors, ...(this.issue ? [this.issue] : [])],
         persistent: !!this.file,
         concurrency: this.settings().concurrency,
-        tasks: this.items().map(current).map(r => ({
-          ...ticket(r),
-          role: r.role,
-          task: brief(r.task),
-          ...(r.error && { error: brief(r.error) }),
-          ...(r.workWarning && { workWarning: brief(r.workWarning) }),
-        })),
+        tasks: this.items().map(task => {
+          const r = current(task)
+          return {
+            ...ticket(r),
+            role: r.role,
+            ...(task.refsOnly && { refsOnly: true }),
+            task: brief(r.task),
+            ...(r.error && { error: brief(r.error) }),
+            ...(r.workWarning && { workWarning: brief(r.workWarning) }),
+          }
+        }),
       }
     }
     const t = this.get(id)
     const r = run === undefined ? current(t) : t.rounds[run - 1]
     if (!r) throw new Error('Run not found')
-    return { ...view(r), version: r.version, messages: r.messages.map(({ id, state }) => ({ id, state })) }
+    return { ...view(t, r), version: r.version, messages: r.messages.map(({ id, state }) => ({ id, state })) }
   }
   private enqueue(t: Task, text?: string) {
     const time = Date.now()
@@ -354,12 +352,14 @@ export class Manager {
     t.rounds.push(r)
     return r
   }
-  spawn(name: string, text: string, refs: string[] = []) {
+  spawn(name: string, text: string, refs: string[] = [], refsOnly = false) {
     this.check()
-    this.role(name)
+    this.role(name, refsOnly)
     const id = randomUUID()
     const t: Task = { id, role: name, task: valid(text), rounds: [] }
     const items = expandWork(this.opts.ctx, refs)
+    if (refsOnly && !items.length) throw Error('refsOnly requires nonempty refs')
+    if (refsOnly) t.refsOnly = true
     if (items.length) t.refs = [...new Set(refs)]
     const r = this.enqueue(t)
     if (items.length) r.refs = items.map((item) => item.ref)
@@ -368,7 +368,7 @@ export class Manager {
     this.store.tasks.push(t)
     this.commit()
     this.schedule()
-    return { ...ticket(r), persistent: !!this.file }
+    return { ...ticket(r), persistent: !!this.file, ...(!this.config && { queuePaused: true }) }
   }
   async send(id: string, text: string) {
     this.check()
@@ -404,7 +404,7 @@ export class Manager {
     const t = this.get(id)
     const old = current(t)
     if (!recoverable(old)) throw Error('Cannot resume in state ' + old.state)
-    this.role(t.role)
+    this.role(t.role, t.refsOnly)
     const r = this.enqueue(t, text === undefined ? undefined : valid(text))
     t.effects = {}
     if (old.state === 'blocked' || old.state === 'interrupted') {
@@ -451,7 +451,7 @@ export class Manager {
       const r = current(t)
       let role: Role
       try {
-        role = this.role(t.role)
+        role = this.role(t.role, t.refsOnly)
         if (t.refs) r.refs = expandWork(this.opts.ctx, t.refs).map((item) => item.ref)
       } catch (e) {
         this.finish(r, 'blocked', reason(e))
@@ -462,7 +462,7 @@ export class Manager {
       r.state = 'running'
       r.startedAt ??= Date.now()
       r.updatedAt = Date.now()
-      r.tools = role.tools
+      r.tools = t.refsOnly ? ['read'] : role.tools
       r.version = createHash('sha256').update(JSON.stringify(role)).digest('hex')
       this.save()
       this.active.set(t.id, job)
@@ -485,6 +485,7 @@ export class Manager {
       if (job.intent) return
       const runner = await create({
         role,
+        refsOnly: t.refsOnly,
         pi,
         ctx,
         agentDir,
@@ -493,6 +494,19 @@ export class Manager {
         parentFile: this.file,
         childFile: t.childFile,
         childId: t.childId,
+        currentWork: t.refs ? ref => {
+          if (!live() || !job.accepting || !this.matches(this.parent) || !r.versions?.[ref] ||
+              r.versions[ref] !== job.target?.[ref]) return
+          const owned = ctx.sessionManager.getBranch().some(entry => {
+            if (entry.type !== 'custom' || entry.customType !== refType) return false
+            const owner = entry.data as { parent?: string; id?: string } | undefined
+            return owner?.parent === this.parent && owner.id === t.id
+          })
+          if (!owned) return
+          // Recompute reachability from the assigned roots, not from the requested ref.
+          const item = expandWork(ctx, t.refs!).find(item => item.ref === ref)
+          if (item?.version === r.versions[ref]) return item
+        } : undefined,
         signal: job.controller.signal,
         onActivity: (text) => {
           if (live() && !job.intent) {
@@ -551,12 +565,10 @@ export class Manager {
         t.rounds[r.run - 2].state === 'completed' &&
         extra.length &&
         extra.length === r.messages.length
-      const base = !existing
-        ? t.task
-        : followup
-          ? ''
-          : 'Check history, files and prior effects before resuming. Avoid repeats. Report unverifiable effects.\nOriginal task: ' +
-            t.task
+      const recovery = t.refsOnly
+        ? 'Resume from history and the current work index only. Report missing evidence.'
+        : 'Check history, files and prior effects before resuming. Avoid repeats. Report unverifiable effects.'
+      const base = !existing ? t.task : followup ? '' : recovery + '\nOriginal task: ' + t.task
       job.accepting = true
       result = await runner.run([base, index, ...extra.map(key)].filter(Boolean).join('\n\n'))
       job.accepting = false

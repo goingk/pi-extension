@@ -1,7 +1,7 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { harness, home } from './harness.ts'
 import {
   makeDetail, detailPath, digest, publish, storeDir, readDetail, readModelDetail, patchDetail, readDocument,
@@ -149,6 +149,14 @@ test('offline references support per-section reads, deduplication, branch isolat
   a.sm.branch(leaf)
   writeFileSync(item.path, 'damaged')
   assert.throws(() => resolveWork(a.ctx, ref), /checksum|verification/)
+  unlinkSync(item.path)
+  for (const read of [() => readWork(a.ctx, ref), () => expandWork(a.ctx, [ref])]) {
+    assert.throws(read, error => {
+      assert.match(error.message, /detail verification failed.*Invalid work detail file/)
+      assert.doesNotMatch(error.message, /ENOENT|task-details/)
+      return true
+    })
+  }
   if (branch) {
     a.sm.branch(branch)
     assert.throws(() => resolveWork(a.ctx, ref))
